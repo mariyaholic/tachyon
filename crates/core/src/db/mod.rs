@@ -1,0 +1,305 @@
+//! Writer and read-only SQLite connection constructors plus ledger maintenance.
+
+pub mod migrations;
+
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::path::Path;
+use std::time::Duration;
+
+use crate::exit::{Error, Result};
+use crate::paths::{join_child_path, FrnCache};
+use migrations::{ensure_fts5_enabled, migrate_0001};
+
+pub const DEFAULT_EVENT_KEEP: usize = 2_000;
+pub const FREELIST_VACUUM_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct VolumeRow {
+    pub id: i64,
+    pub mount: String,
+    pub serial: Option<i64>,
+    pub mode: String,
+    pub journal_id: Option<i64>,
+    pub next_usn: i64,
+    pub root_frn: Option<i64>,
+    pub indexed_at: Option<i64>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileEntry {
+    pub volume_id: i64,
+    pub frn: i64,
+    pub parent_frn: i64,
+    pub name: String,
+    pub depth: i64,
+    pub kind: String,
+    pub size: Option<i64>,
+    pub mtime: Option<i64>,
+    pub attrs: i64,
+}
+
+/// Opens `sugu.sqlite` as the sole writer (`tachyon-idx` / `tachyon index`),
+/// verifying FTS5 support and running migration 0001 inside `BEGIN IMMEDIATE`.
+pub fn open_writer(db_path: &Path, busy_timeout_ms: u64) -> Result<Connection> {
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+                context: "create sugu database directory",
+                source,
+            })?;
+        }
+    }
+
+    let is_new = !db_path.exists();
+    let conn = Connection::open(db_path).map_err(map_sqlite_err)?;
+    conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
+        .map_err(map_sqlite_err)?;
+
+    ensure_fts5_enabled(&conn)?;
+    if is_new {
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+            .map_err(map_sqlite_err)?;
+    }
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -2048;
+         PRAGMA foreign_keys = ON;",
+    )
+    .map_err(map_sqlite_err)?;
+
+    migrate_0001(&conn)?;
+    Ok(conn)
+}
+
+/// Opens `sugu.sqlite` strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = 1`)
+/// for the palette and query commands so the UI process can never write the ledger.
+pub fn open_readonly(db_path: &Path, busy_timeout_ms: u64) -> Result<Connection> {
+    if !db_path.exists() {
+        return Err(Error::NotFound(format!(
+            "index database does not exist yet at {}",
+            db_path.display()
+        )));
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).map_err(map_sqlite_err)?;
+    conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
+        .map_err(map_sqlite_err)?;
+    ensure_fts5_enabled(&conn)?;
+    conn.execute_batch(
+        "PRAGMA query_only = 1;
+         PRAGMA cache_size = -2048;",
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(conn)
+}
+
+pub fn upsert_volume(
+    conn: &Connection,
+    mount: &str,
+    serial: Option<i64>,
+    mode: &str,
+    journal_id: Option<i64>,
+    root_frn: Option<i64>,
+    state: &str,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO tachyon_volumes (mount, serial, mode, journal_id, next_usn, root_frn, state)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)
+         ON CONFLICT(mount) DO UPDATE SET
+           serial = COALESCE(excluded.serial, tachyon_volumes.serial),
+           mode = excluded.mode,
+           journal_id = COALESCE(excluded.journal_id, tachyon_volumes.journal_id),
+           root_frn = COALESCE(excluded.root_frn, tachyon_volumes.root_frn),
+           state = excluded.state",
+        params![mount, serial, mode, journal_id, root_frn, state],
+    )
+    .map_err(map_sqlite_err)?;
+
+    let id: i64 = conn
+        .query_row(
+            "SELECT id FROM tachyon_volumes WHERE mount = ?1",
+            [mount],
+            |r| r.get(0),
+        )
+        .map_err(map_sqlite_err)?;
+    Ok(id)
+}
+
+pub fn get_volume(conn: &Connection, volume_id: i64) -> Result<Option<VolumeRow>> {
+    conn.query_row(
+        "SELECT id, mount, serial, mode, journal_id, next_usn, root_frn, indexed_at, state
+         FROM tachyon_volumes WHERE id = ?1",
+        [volume_id],
+        row_to_volume,
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+}
+
+pub fn list_volumes(conn: &Connection) -> Result<Vec<VolumeRow>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, mount, serial, mode, journal_id, next_usn, root_frn, indexed_at, state
+             FROM tachyon_volumes ORDER BY id ASC",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt.query_map([], row_to_volume).map_err(map_sqlite_err)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(map_sqlite_err)?);
+    }
+    Ok(out)
+}
+
+fn row_to_volume(r: &rusqlite::Row<'_>) -> rusqlite::Result<VolumeRow> {
+    Ok(VolumeRow {
+        id: r.get(0)?,
+        mount: r.get(1)?,
+        serial: r.get(2)?,
+        mode: r.get(3)?,
+        journal_id: r.get(4)?,
+        next_usn: r.get(5)?,
+        root_frn: r.get(6)?,
+        indexed_at: r.get(7)?,
+        state: r.get(8)?,
+    })
+}
+
+pub fn record_event(
+    conn: &Connection,
+    at: i64,
+    volume_id: Option<i64>,
+    kind: &str,
+    detail: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO tachyon_events (at, volume_id, kind, detail) VALUES (?1, ?2, ?3, ?4)",
+        params![at, volume_id, kind, detail],
+    )
+    .map_err(map_sqlite_err)?;
+    trim_events(conn, DEFAULT_EVENT_KEEP)?;
+    Ok(())
+}
+
+pub fn trim_events(conn: &Connection, keep: usize) -> Result<usize> {
+    let deleted = conn
+        .execute(
+            "DELETE FROM tachyon_events
+             WHERE id NOT IN (
+               SELECT id FROM tachyon_events ORDER BY at DESC, id DESC LIMIT ?1
+             )",
+            [keep as i64],
+        )
+        .map_err(map_sqlite_err)?;
+    Ok(deleted)
+}
+
+pub fn maybe_incremental_vacuum(conn: &Connection, threshold_bytes: u64) -> Result<bool> {
+    let page_size: i64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .map_err(map_sqlite_err)?;
+    let freelist_count: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .map_err(map_sqlite_err)?;
+    let free_bytes = (page_size.max(0) as u64).saturating_mul(freelist_count.max(0) as u64);
+    if free_bytes > threshold_bytes {
+        conn.execute_batch("PRAGMA incremental_vacuum;")
+            .map_err(map_sqlite_err)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Reconstructs the full Windows path of `(volume_id, frn)` by walking `parent_frn` links
+/// up to `root_frn`, memoizing intermediate nodes inside `cache`.
+pub fn resolve_frn_path(
+    conn: &Connection,
+    cache: &mut FrnCache,
+    volume_id: i64,
+    frn: i64,
+    mount: &str,
+    root_frn: Option<i64>,
+) -> Result<String> {
+    if let Some(hit) = cache.get(volume_id, frn) {
+        return Ok(hit.to_string());
+    }
+
+    let mut chain: Vec<(i64, String)> = Vec::new();
+    let mut cur = frn;
+    let mut base_prefix = mount.to_string();
+
+    for _ in 0..128 {
+        if root_frn == Some(cur) {
+            base_prefix = mount.to_string();
+            break;
+        }
+        if let Some(cached) = cache.get(volume_id, cur) {
+            base_prefix = cached.to_string();
+            break;
+        }
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT parent_frn, name FROM tachyon_files WHERE volume_id = ?1 AND frn = ?2",
+                params![volume_id, cur],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        let Some((parent_frn, name)) = row else {
+            break;
+        };
+        chain.push((cur, name));
+        if parent_frn == cur || root_frn == Some(parent_frn) {
+            base_prefix = mount.to_string();
+            break;
+        }
+        cur = parent_frn;
+    }
+
+    let mut built = base_prefix;
+    for (node_frn, name) in chain.into_iter().rev() {
+        built = join_child_path(&built, &name);
+        cache.insert(volume_id, node_frn, built.clone());
+    }
+    Ok(built)
+}
+
+pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO tachyon_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+pub fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM tachyon_meta WHERE key = ?1",
+        [key],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+}
+
+pub fn map_sqlite_err(err: rusqlite::Error) -> Error {
+    if matches!(
+        err,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
+                ..
+            },
+            _
+        )
+    ) {
+        return Error::Busy(format!(
+            "database write lock held by another process: {err}"
+        ));
+    }
+    Error::Db(err)
+}

@@ -1,0 +1,46 @@
+# tachyon — agent instructions
+
+## What this repo is
+
+Tachyon (atlas `mh-sugu-001`) indexes file names from the NTFS change journal into SQLite FTS5
+trigrams and finds them as you type. M0 indexes names only.
+
+## Build / test
+
+`cargo fmt --all --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace`.
+
+## Layout
+
+`crates/core` (types, ranking, db, migration 0001), `crates/idx` (`tachyon-idx`, the only part that
+opens a volume handle), `crates/app` (`tachyon` CLI, verbs, palette model, `theme.rs`),
+`docs/spec-m0.md`.
+
+## Conventions
+
+The palette paints only from `crates/app/src/theme.rs` (canon tokens). The palette process never
+needs a volume handle.
+
+## Gotchas
+
+Tachyon owns migration 0001 of `sugu.sqlite`, which Clipbase builds on.
+
+<!-- uika:law:begin -->
+## Uika estate law (generated — do not edit inside the markers)
+
+This repo is part of the Uika estate. The estate layer lives in the harness homes; this
+block carries only what every session here must obey. Edit the source (Uika `estate.json`),
+never this block; `uika docs render` regenerates it.
+
+- **Session start:** freshness scan (mtime-first), then read `WORKSTACK.md`.
+- **Handoff:** one 6-line block in the WORKSTACK thread — `From→To / Done / Next / Files / Verify / Blockers` (skills/handoff-protocol).
+- **Names:** handle `<harness>.<role>`; harness ∈ {claude, codex, opencode, cline, gemini, commandcode, dsh, freebuff, mimo, hermes}; role ∈ {tower, scout, impl, review, judge}. Model is a field, never a name.
+- **Branches:** `<feat|fix|docs|chore>/<kebab-topic>`, ≤ 4 words, no agent names. Never push or rewrite main.
+- **Posture:** near-autopilot, secrets egress-locked, self-edit lock full.
+- **Find things:** `uika find` / `uika where` before exploring; `uika path` / `uika layout` for where a file goes.
+- **Prose:** in chat replies, files, code comments, commits and product text, never write a negation-first reveal, significance designation, abstraction agency, deferred noun, coy or thesis-shaped header, aphoristic closer, straw-man knockdown, fragment cadence, dressed metaphor or label-first framing (skills/plain-prose, ADR-0062).
+- **Finish:** run the wrap checklist; update `WORKSTACK.md`.
+
+Full laws: Uika `AGENTS.md` and `register/adr/`. Skills: skills/handoff-protocol, find-fast, estate-sync, plain-prose.
+<!-- uika:generated from estate.json; edit the source, not this file -->
+<!-- uika:docs v1 · sha256:e2ad5a28c274 -->
+<!-- uika:law:end -->

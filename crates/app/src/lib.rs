@@ -1,0 +1,359 @@
+//! Tachyon CLI & UI crate root.
+
+pub mod actions;
+pub mod palette;
+pub mod theme;
+pub mod tray;
+
+use chrono::Utc;
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+
+use actions::{execute_verb, Verb};
+use tachyon_core::config::Config;
+use tachyon_core::db::{list_volumes, open_readonly, open_writer};
+use tachyon_core::exit::{Error, Exit, Result};
+use tachyon_core::paths::{PathEnvironment, Paths};
+use tachyon_core::probe::{build_probe_doc, status_probe_exit};
+use tachyon_core::query::{query_index, QueryFilter};
+use tachyon_idx::service::{apply_service_action, ServiceAction};
+use tachyon_idx::usn::{probe_volume_usn, validate_usn_filesystem};
+use tachyon_idx::walk::{walk_directory, WalkOptions};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "tachyon",
+    version,
+    about = "Tachyon fast filename index and resident launcher inside sugu.sqlite"
+)]
+pub struct Cli {
+    #[arg(long)]
+    pub probe: bool,
+    #[arg(long)]
+    pub status: bool,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Query indexed filenames
+    Query {
+        text: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        root: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open a result by path or "(volume_id:frn)" id
+    Open { target: String },
+    /// Reveal a result in Explorer by path or "(volume_id:frn)" id
+    Reveal { target: String },
+    /// Report volume modes, counts, and index staleness
+    Status {
+        #[arg(long)]
+        probe: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Index a directory (walk) or NTFS volume (usn)
+    Index {
+        #[arg(long)]
+        volume: Option<String>,
+        #[arg(long)]
+        walk: Option<PathBuf>,
+        #[arg(long)]
+        rebuild: bool,
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        follow_links: bool,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long = "exclude")]
+        excludes: Vec<String>,
+    },
+    /// Manage per-machine indexer service (install|remove|start|stop)
+    Service { action: String },
+    /// Delete the index database (requires --yes) and report rebuild cost
+    Wipe {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Emit machine-readable M0 probe document
+    Probe {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct WipeReport {
+    pub removed_bytes: u64,
+    pub rebuild_estimate_note: String,
+}
+
+pub fn wipe_database(db_path: &Path, yes: bool) -> Result<WipeReport> {
+    if !yes {
+        return Err(Error::Cli(
+            "wipe refuses to delete the index database without --yes".to_string(),
+        ));
+    }
+
+    let mut removed_bytes = 0u64;
+    let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm = PathBuf::from(format!("{}-shm", db_path.display()));
+
+    for candidate in [db_path, wal.as_path(), shm.as_path()] {
+        if candidate.exists() {
+            let len = std::fs::metadata(candidate).map(|m| m.len()).unwrap_or(0);
+            std::fs::remove_file(candidate).map_err(|source| Error::Io {
+                context: "remove index database file",
+                source,
+            })?;
+            removed_bytes += len;
+        }
+    }
+
+    Ok(WipeReport {
+        removed_bytes,
+        rebuild_estimate_note:
+            "Next index requires full rebuild (< 8 s per 1M names in usn mode, ~45-90 s in walk mode)"
+                .to_string(),
+    })
+}
+
+pub fn run(cli: Cli) -> i32 {
+    match dispatch(cli) {
+        Ok(exit) => exit.code(),
+        Err(err) => {
+            eprintln!("tachyon: {err}");
+            err.exit().code()
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<Exit> {
+    let env = PathEnvironment::capture();
+    let paths = Paths::resolve(&env)?;
+    paths.ensure_dirs()?;
+    let cfg = Config::load(&paths.config)?;
+
+    if cli.probe {
+        return run_probe(&paths, &cfg, true);
+    }
+    if cli.status {
+        return run_status(&paths, &cfg, false);
+    }
+
+    let Some(cmd) = cli.command else {
+        println!(
+            "tachyon palette ready (hotkey={}; read-only ledger={})",
+            cfg.hotkey,
+            paths.db.display()
+        );
+        return Ok(Exit::Ok);
+    };
+
+    match cmd {
+        Command::Query {
+            text,
+            limit,
+            kind,
+            root,
+            json,
+        } => {
+            if text.trim().is_empty() {
+                if json {
+                    println!("{{\"stale\":false,\"results\":[]}}");
+                }
+                return Ok(Exit::Ok);
+            }
+            let conn = open_readonly(&paths.db, cfg.busy_timeout_ms)?;
+            let resp = query_index(&conn, &text, &QueryFilter { limit, kind, root })?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).unwrap_or_default()
+                );
+            } else {
+                for row in &resp.results {
+                    println!("[{}] {}", row.kind, row.path);
+                }
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Open { target } => {
+            let p = resolve_target_path(&paths.db, cfg.busy_timeout_ms, &target)?;
+            execute_verb(Verb::Open, &p)?;
+            Ok(Exit::Ok)
+        }
+        Command::Reveal { target } => {
+            let p = resolve_target_path(&paths.db, cfg.busy_timeout_ms, &target)?;
+            execute_verb(Verb::Reveal, &p)?;
+            Ok(Exit::Ok)
+        }
+        Command::Status { probe, json } => {
+            if probe {
+                run_probe(&paths, &cfg, json)
+            } else {
+                run_status(&paths, &cfg, json)
+            }
+        }
+        Command::Index {
+            volume,
+            walk,
+            rebuild,
+            once: _,
+            follow_links,
+            limit,
+            excludes,
+        } => {
+            let mut conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
+            let mut merged_excludes = cfg.excludes.clone();
+            merged_excludes.extend(excludes);
+            if let Some(root) = walk {
+                let report = walk_directory(
+                    &mut conn,
+                    &root,
+                    &WalkOptions {
+                        excludes: merged_excludes,
+                        follow_links: follow_links || cfg.follow_links,
+                        limit,
+                        rebuild,
+                    },
+                    Utc::now().timestamp(),
+                )?;
+                println!("indexed {} entries (mode=walk)", report.inserted);
+                Ok(Exit::Ok)
+            } else if let Some(vol) = volume {
+                if !cfg!(windows) {
+                    return Err(Error::Unsupported(
+                        "USN journal indexing requires Windows".to_string(),
+                    ));
+                }
+                if probe_volume_usn(&vol) != Some(true) {
+                    validate_usn_filesystem("unknown")?;
+                }
+                Ok(Exit::Ok)
+            } else {
+                Err(Error::Cli(
+                    "specify either --walk <DIR> or --volume <DRIVE>".to_string(),
+                ))
+            }
+        }
+        Command::Service { action } => {
+            let act = match action.to_ascii_lowercase().as_str() {
+                "install" => ServiceAction::Install,
+                "remove" => ServiceAction::Remove,
+                "start" => ServiceAction::Start,
+                "stop" => ServiceAction::Stop,
+                other => return Err(Error::Cli(format!("unknown service action: {other}"))),
+            };
+            #[cfg(windows)]
+            {
+                let mut mgr = tachyon_idx::service::WindowsScmManager;
+                let conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
+                let exe = std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "tachyon-idx.exe".to_string());
+                apply_service_action(&mut mgr, act, &exe, Some(&conn), Utc::now().timestamp())?;
+                println!("service {action} ok");
+                Ok(Exit::Ok)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = act;
+                Err(Error::Unsupported(
+                    "Windows service control is not available on this OS".to_string(),
+                ))
+            }
+        }
+        Command::Wipe { yes } => {
+            let report = wipe_database(&paths.db, yes)?;
+            println!(
+                "wiped {} bytes from {}. {}",
+                report.removed_bytes,
+                paths.db.display(),
+                report.rebuild_estimate_note
+            );
+            Ok(Exit::Ok)
+        }
+        Command::Probe { json } => run_probe(&paths, &cfg, json || true),
+    }
+}
+
+fn resolve_target_path(db: &Path, busy_ms: u64, target: &str) -> Result<PathBuf> {
+    if let Some((vol_str, frn_str)) = target.split_once(':') {
+        if let (Ok(vol), Ok(frn)) = (vol_str.parse::<i64>(), frn_str.parse::<i64>()) {
+            if vol > 0 {
+                let conn = open_readonly(db, busy_ms)?;
+                let path: Option<String> = conn
+                    .query_row(
+                        "SELECT path FROM tachyon_fts WHERE volume_id = ?1 AND frn = ?2 LIMIT 1",
+                        rusqlite::params![vol, frn],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if let Some(p) = path {
+                    return Ok(PathBuf::from(p));
+                }
+                return Err(Error::NotFound(format!(
+                    "row {vol}:{frn} not found in index"
+                )));
+            }
+        }
+    }
+    Ok(PathBuf::from(target))
+}
+
+fn run_status(paths: &Paths, cfg: &Config, json: bool) -> Result<Exit> {
+    let usn_avail = probe_volume_usn("C:\\");
+    let doc = build_probe_doc(&paths.db, cfg.busy_timeout_ms, usn_avail);
+    let vols = if let Ok(conn) = open_readonly(&paths.db, cfg.busy_timeout_ms) {
+        list_volumes(&conn).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if json {
+        let payload = serde_json::json!({
+            "probe": doc,
+            "volumes": vols.iter().map(|v| serde_json::json!({
+                "id": v.id,
+                "mount": v.mount,
+                "mode": v.mode,
+                "state": v.state,
+                "next_usn": v.next_usn,
+            })).collect::<Vec<_>>(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else {
+        println!(
+            "tachyon: files={} stale={} usn_available={:?} hotkey={}",
+            doc.indexed_files, doc.stale, doc.modes.usn.available, cfg.hotkey
+        );
+    }
+    Ok(Exit::Ok)
+}
+
+fn run_probe(paths: &Paths, cfg: &Config, json: bool) -> Result<Exit> {
+    let usn_avail = probe_volume_usn("C:\\");
+    let doc = build_probe_doc(&paths.db, cfg.busy_timeout_ms, usn_avail);
+    let exit = status_probe_exit(&doc);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    } else {
+        println!(
+            "tachyon: v={} files={} stale={}",
+            doc.v, doc.indexed_files, doc.stale
+        );
+    }
+    Ok(exit)
+}

@@ -1,0 +1,21 @@
+[package]
+name = "tachyon-idx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tachyon-idx"
+path = "src/main.rs"
+
+[dependencies]
+tachyon-core = { path = "../core" }
+clap.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
