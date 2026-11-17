@@ -557,7 +557,35 @@ fn fetch_candidates(
              JOIN tachyon_files f ON f.volume_id = fts.volume_id AND f.frn = fts.frn
              WHERE tachyon_fts MATCH ?{extra} LIMIT ?"
         );
-        let got = run_rows(conn, &sql, args, None, budget, volumes)?;
+        let mut got = run_rows(conn, &sql, args, None, budget, volumes)?;
+        if got.rows.len() as i64 >= cap && !got.stopped {
+            // The cap cut the match list in storage order, so the exact or prefix match of a
+            // common word can lie beyond it. Fetch those first, shortest names first (an exact
+            // match is the shortest), and put them ahead of the rest.
+            let n = term.chars().count() as i64;
+            let mut args = vec![
+                Value::Text(format!("\"{escaped}\"")),
+                Value::Integer(n),
+                Value::Text(term.to_string()),
+            ];
+            args.extend(w.args.iter().cloned());
+            args.push(Value::Integer(cap));
+            let sql = format!(
+                "SELECT f.volume_id, f.frn, f.name, fts.path, f.kind, f.size, f.mtime, f.attrs
+                 FROM tachyon_fts fts
+                 JOIN tachyon_files f ON f.volume_id = fts.volume_id AND f.frn = fts.frn
+                 WHERE tachyon_fts MATCH ? AND substr(tachyon_fold(f.name), 1, ?) = ?{extra}
+                 ORDER BY length(f.name) LIMIT ?"
+            );
+            let first = run_rows(conn, &sql, args, None, budget, volumes)?;
+            let seen: HashSet<(i64, i64)> =
+                first.rows.iter().map(|r| (r.volume_id, r.frn)).collect();
+            got.rows.retain(|r| !seen.contains(&(r.volume_id, r.frn)));
+            got.stopped |= first.stopped;
+            let mut rows = first.rows;
+            rows.append(&mut got.rows);
+            got.rows = rows;
+        }
         if !got.rows.is_empty() || term.is_ascii() {
             return Ok(got);
         }
@@ -1202,6 +1230,38 @@ mod tests {
         let r = query_with(&c, "report", &QueryFilter::default(), &mut ctx).unwrap();
         assert_eq!(names(&r), vec!["reports"]);
         assert_eq!(r.filtered_by_access, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_name_survives_the_fts_cap() {
+        let (dir, conn) = db("ftscap");
+        let vol = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        // 450 prefix matches first in storage order, the exact name last. The default limit of
+        // 50 gives a cap of 400, so the first FTS pass never reaches the exact row.
+        for i in 0..450 {
+            put(
+                &conn,
+                vol,
+                100 + i,
+                &file(&format!("common_{i:03}.txt")),
+                &format!(r"C:\d\common_{i:03}.txt"),
+            );
+        }
+        put(&conn, vol, 9_000, &file("common"), r"C:\d\common");
+        // And a mid-name match that the priority pass must not promote above it.
+        put(&conn, vol, 9_001, &file("xcommon"), r"C:\d\xcommon");
+        conn.execute_batch("COMMIT").unwrap();
+        let c = ro(&dir);
+        let r = query_index(&c, "common", &QueryFilter::default()).unwrap();
+        assert_eq!(r.results[0].name, "common", "exact match ranks first");
+        assert!(r.more, "the list is still capped");
+        assert!(r.total_hint.is_none());
+        // Case and a longer term still work through the same pass.
+        let r = query_index(&c, "COMMON_44", &QueryFilter::default()).unwrap();
+        assert!(r.results.iter().all(|x| x.name.starts_with("common_44")));
+        assert_eq!(r.results.len(), 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
