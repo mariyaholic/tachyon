@@ -1,0 +1,284 @@
+# State machines in Tachyon
+
+This file records the state machines the code implements without naming them. Each section lists
+the states, where each state is stored, the transitions with the code that performs them, and the
+gaps found while reading. File and line references are against commit `c6282dd`; later commits
+move the lines. The last column of each gap table says what happened to the gap.
+
+Disposition codes: **fixed** names the commit subject that fixes it, **harmless** says why it is
+left, **deferred** names a larger change that this pass does not make.
+
+## 1. Volume lifecycle
+
+### Stored state
+
+| Place | Values | Writer |
+|---|---|---|
+| `tachyon_volumes.state` | `idle`, `indexing`, `stale`, `error` (CHECK constraint) | idx |
+| `tachyon_volumes.mode` | `usn`, `walk` | idx |
+| `tachyon_volumes.next_usn`, `journal_id`, `serial`, `indexed_at` | cursor and identity | idx |
+| `tachyon_meta` `volume.<id>.phase` | `initial`, `catchup`, `live`, `walk` (absent before first set) | `set_phase`, `usn_live.rs:177` |
+| `tachyon_meta` `volume.<id>.offline` | `1` or absent | `mark_offline` / `mark_online`, `volumes.rs:150,162` |
+| `tachyon_meta` `volume.<id>.sizes` | `partial`, `complete` or absent | `stat_pass.rs:131,151,210` |
+
+`mark_online` with a changed serial deletes every `volume.<id>.*` key (`volumes.rs:204`), so a
+rebuilt volume starts with no phase, offline or sizes key.
+
+### Transitions
+
+| # | From | Event | To | Code |
+|---|---|---|---|---|
+| V1 | no row | worker starts, volume handle opens | `indexing`, mode `usn` | `usn_live.rs:572` (`upsert_volume`) |
+| V2 | any | worker starts, access denied | `indexing`, mode `walk`, event `walk_only`, then walk worker | `usn_live.rs:552-566` |
+| V3 | `indexing`, cursor 0 | `Fresh` | phase `initial`, `initial_load` | `usn_live.rs:606`, `initial.rs:79` |
+| V4 | `indexing` | initial load commits | `idle`, cursor = captured `next_usn` | `initial.rs:155` |
+| V5 | `idle` | `set_phase catchup`, pump starts | phase `catchup` (state unchanged) | `usn_live.rs:634` |
+| V6 | any | pump applies a batch | `idle`, cursor advanced | `usn.rs:457` |
+| V7 | phase `catchup` | cursor reaches tail captured before catch-up | phase `live` | `usn_live.rs:662-665` |
+| V8 | any | stored `journal_id` differs | rows wiped, `idle`, cursor 0, event `journal_reset`, then V3 | `usn.rs:131-176` |
+| V9 | any | cursor below `lowest_valid_usn` | rows wiped, `indexing`, cursor 0, event `journal_wrap`, then V3 | `usn_live.rs:133-162` |
+| V10 | any | drive removed (mask diff) | `stale`, `offline = 1`, event `offline`; worker stopped first | `supervisor.rs:262-268`, `volumes.rs:150` |
+| V11 | `stale` | drive returns, same serial | `idle`, `offline` cleared, event `online`; worker restarts via V1 | `supervisor.rs:269-283`, `volumes.rs:162-189` |
+| V12 | `stale` | drive returns, other serial | rows wiped, all `volume.<id>.*` keys deleted, `indexing`, event `rebuild`; worker restarts via V1 | `volumes.rs:190-222` |
+| V13 | walk volume | first walk commits | `idle`, phase `walk`, sizes `complete` | `walk.rs:205`, `supervisor.rs:316-333` |
+| V14 | walk volume | rescan every 6 h | `indexing` (upsert) then `idle` on commit | `walk.rs:47`, `supervisor.rs:296-338` |
+| V15 | sizes absent or `complete` | `fill_sizes` starts | sizes `partial` | `stat_pass.rs:151` |
+| V16 | sizes `partial` | pass visits every directory | sizes `complete` | `stat_pass.rs:210` |
+| V17 | sizes `partial` | stop signalled | stays `partial`; next start spawns the pass again (`usn_live.rs:620-621`) | `stat_pass.rs:154-157` |
+
+State `error` is in the CHECK constraint, in `derive_status` (`palette.rs:151`) and in one palette
+test. No code writes it.
+
+### Gaps
+
+| # | Gap | Disposition |
+|---|---|---|
+| G-V1 | Resume with `Continue` runs `upsert_volume(.., "indexing")` (V1) and V7 sets only the phase. When no record is pending, no batch runs, so state stays `indexing` and the palette shows "Catching up" on an idle volume until the next file change. | fixed: `fix(idx): leave indexing state when the journal reaches the tail` |
+| G-V2 | No transition to `error`. A worker that ends with an error keeps its old phase and state; the palette says Live. | fixed: `fix(idx): restart failed volume workers with backoff` (R2) |
+| G-V3 | At start the supervisor does not compare the stored volumes with the present drives. A drive removed while the service was down is never marked offline. A drive removed while running and back before the next start keeps `offline = 1` forever (the mask baseline is taken at start, so no arrival event comes). A drive swapped while the service was down keeps its rows because `upsert_volume` overwrites the serial without a rebuild (walk mode has no journal id to catch it). | fixed: `fix(idx): reconcile offline and serial state at supervisor start` |
+| G-V4 | A new or rebuilt USN volume has no `sizes` key (or a leftover `complete`) during the initial load, so `sizes_partial` is false while every size is NULL. | fixed: `fix(idx): mark sizes partial before the initial load` |
+| G-V5 | A crash during the initial load leaves `next_usn = 0` and partial rows. The restart re-enumerates, but rows of files deleted in between keep their old depth and FTS rows because the final cleanup deletes only `depth = 0` rows. | fixed: same commit as G-V4 (`initial_load` clears leftover rows first) |
+| G-V6 | `reconcile_journal_id` sets `idle` and `indexed_at = now` right after wiping the rows. `initial_load` sets `indexing` a few statements later. | harmless: same thread, no query-visible window beyond a crash, and a crash restarts at `Fresh` |
+| G-V7 | Phase stays `live` after the worker stops or the drive goes offline. | harmless: `derive_status` skips offline volumes and reports `Stopped` when the service is stopped; worker errors now set `error` |
+| G-V8 | `walk_directory` holds one write transaction for the whole traversal (`walk.rs:50-209`), so a walk of a large root blocks every other writer. | deferred: needs the walk to collect rows first or write in chunks; the Busy retry added for R1 absorbs short walks |
+| G-V9 | `walk_directory` has no stop check, so `stop_drive` and `shutdown` wait for a running walk to finish. | deferred: needs a cancel input on `WalkOptions` and a non-error cancel result |
+| G-V10 | The size thread is joined by `thread::scope`; when the pump returns an error, or with `index --volume --once`, the scope waits for the whole size pass. | fixed: `fix(idx): stop the size pass when the pump returns` (R5) |
+| G-V11 | Two writer connections (pump, size pass) contend with a 2 s busy timeout; a snapshot upgrade in a deferred transaction fails at once with Busy. | fixed: `fix(idx): let the size pass and the pump share the write lock` (R1) |
+
+## 2. USN resume decision and cursor
+
+### Stored state
+
+`tachyon_volumes.journal_id`, `tachyon_volumes.next_usn`. In memory: `JournalInfo` from
+`FSCTL_QUERY_USN_JOURNAL` (`journal_id`, `first_usn`, `next_usn`, `lowest_valid_usn`).
+
+`adopt_journal_id` (`usn_live.rs:166`) runs before the decision and fills a NULL `journal_id`
+without an event, so a NULL id never produces `IdChanged`.
+
+### Decision (`decide_resume`, `usn_live.rs:119-131`)
+
+Evaluated in this order:
+
+| Condition | Result | Action |
+|---|---|---|
+| stored id is set and differs from live id | `IdChanged` | `reconcile_journal_id` wipes the volume, event `journal_reset`, continue as `Fresh` (`usn_live.rs:586-589`) |
+| stored cursor is 0 | `Fresh` | capture live `next_usn`, initial load, store the capture (`usn_live.rs:604-619`) |
+| stored cursor below `lowest_valid_usn` | `Wrapped` | `rebuild_after_wrap`, event `journal_wrap`, continue as `Fresh` (`usn_live.rs:590-593`) |
+| otherwise | `Continue` | read from the stored cursor |
+
+### Cursor transitions
+
+| # | Event | Cursor | Code |
+|---|---|---|---|
+| U1 | initial load commits | captured `next_usn` | `initial.rs:155` |
+| U2 | batch applied inside the transaction | the read's `next`, or the last record's USN for a non-final 512-record chunk | `usn_live.rs:243-262`, `usn.rs:454-461` |
+| U3 | empty read | in memory only, stored with the next batch | `usn_live.rs:236-239` |
+| U4 | journal id changes, wrap, serial rebuild | 0 | `usn.rs:161`, `usn_live.rs:148`, `volumes.rs:198` |
+
+A mid-read crash replays at most one chunk. Replays are safe because every upsert is idempotent.
+
+### Gaps
+
+| # | Gap | Disposition |
+|---|---|---|
+| G-U1 | A stored cursor above the live `next_usn` is not detected. `FSCTL_READ_USN_JOURNAL` then fails, the worker ends, and the restart loop (G-V2) repeats the same failure. | fixed: `fix(idx): rebuild when the stored cursor is ahead of the journal` |
+| G-U2 | `ERROR_JOURNAL_ENTRY_DELETED` during a live read (cursor overtaken while running) ends the worker with an error. | fixed by the restart in G-V2: the restart sees `Wrapped` and rebuilds |
+| G-U3 | The mid-chunk cursor is the last record's own USN, so the next read repeats that record. | harmless: idempotent upsert |
+
+## 3. Supervisor worker tasks
+
+### Stored state
+
+In memory only: `Supervisor.tasks: BTreeMap<task_key, Task { entry, stop, handle }>`, the drive
+`mask`, and each worker's `StopSignal`. The task key is the folded mount without a trailing slash
+(`supervisor.rs:118-120`).
+
+### Transitions
+
+| # | From | Event | To | Code |
+|---|---|---|---|---|
+| S1 | no task | `start(entry)` and no live task for the mount | running (new thread) | `supervisor.rs:145-166` |
+| S2 | running | `start` again for the same mount | unchanged | `supervisor.rs:146-148` |
+| S3 | running | worker returns | finished, not yet reaped | thread end |
+| S4 | finished | `reap()` each poll | removed, error logged | `supervisor.rs:183-202`, `supervisor.rs:251-255` |
+| S5 | running | drive removed: `stop_drive` | stop signal set, `cancel_io` until finished, joined, removed | `supervisor.rs:167-181`, `214-221` |
+| S6 | running | `shutdown` | all stop signals set, joined | `supervisor.rs:204-212` |
+| S7 | any | drive arrival | `mark_online`, then `start` for each plan entry on that letter | `supervisor.rs:270-288` |
+| S8 | walk worker | rescan timer | one more `walk_directory` (every 6 h) | `supervisor.rs:296-338` |
+| S9 | any | serial change on arrival | `mark_online` rebuilds, worker restarts with a fresh `Fresh` load | `volumes.rs:190-222` |
+
+### Gaps
+
+| # | Gap | Disposition |
+|---|---|---|
+| G-S1 | S4 only logs. A worker that ends is not restarted until its drive is removed and returns. | fixed: `fix(idx): restart failed volume workers with backoff` |
+| G-S2 | `run` returns early through `?` on a database error (`supervisor.rs:267,276`) without calling `shutdown`; workers keep running while the service reports stopped. | fixed: same commit; `run` shuts down on every path |
+| G-S3 | A worker that returns `Ok` without a stop request (a cancelled read with no shutdown) is dropped silently. | fixed: same commit; it restarts like an error |
+| G-S4 | A plan entry with no volume row yet (walk root missing) has nowhere to record an error. | handled: the event is recorded with no volume id, and the restart still backs off |
+| G-S5 | Drive polling and reaping share one loop, so a long `stop_drive` join delays reaping. | harmless: joins return within the cancel loop's 10 ms steps for USN workers; walk workers are G-V9 |
+
+## 4. Windows service host status
+
+### Stored state
+
+Statics in `service.rs` host module: `STATE: AtomicU32`, `STATUS_HANDLE`, `STOP: OnceLock<Arc<StopSignal>>`,
+`CONTEXT`. The persistent flag `tachyon_meta service_installed` is written by `service install/remove`
+only (`service.rs:143,150`).
+
+### Transitions (reported through `SetServiceStatus`)
+
+| # | From | Event | To | Code |
+|---|---|---|---|---|
+| H1 | process start | `StartServiceCtrlDispatcherW` | `START_PENDING` (initial value of `STATE`) | `service.rs:366-390` |
+| H2 | `START_PENDING` | `service_main` registered the handler | `START_PENDING` reported, wait hint 10 s | `service.rs:341` |
+| H3 | `START_PENDING` | supervisor thread spawned | `RUNNING`, accepts STOP and SHUTDOWN | `service.rs:350-360` |
+| H4 | `RUNNING` | STOP or SHUTDOWN control | `STOP_PENDING`, wait hint 15 s, stop signal set | `service.rs:311-317` |
+| H5 | any | INTERROGATE | current state repeated | `service.rs:318-327` |
+| H6 | `STOP_PENDING` or `RUNNING` | supervisor thread joined | `STOPPED`, exit code 0 | `service.rs:361-362` |
+| H7 | `START_PENDING` | `CONTEXT` missing or handler registration fails | `STOPPED` (or return with no report) | `service.rs:337,345-347` |
+
+### Gaps
+
+| # | Gap | Disposition |
+|---|---|---|
+| G-H1 | `run` returning an error (database open, FTS rewrite) ends the thread, and H6 reports `STOPPED` with exit code 0. The SCM sees a clean stop, so recovery actions never fire and `sc query` shows nothing wrong. | fixed: `fix(idx): report a failed supervisor as a service error` (Windows-only, compile-checked) |
+| G-H2 | `STOP` is stored after the handler is registered (`service.rs:344`), so a STOP control arriving in that gap finds `STOP` empty and is lost; the service then never stops. | fixed: same commit; the signal is created before the handler is registered |
+| G-H3 | `STOP_PENDING` reports checkpoint 0. | harmless: the SCM accepts a pending state with checkpoint 0 and uses the wait hint |
+| G-H4 | `load_resumed_cursor` reads a legacy key `volume_<id>_next_usn` that nothing writes. | harmless: unused outside its own test |
+
+## 5. Palette controller
+
+### Stored state
+
+| Place | Field |
+|---|---|
+| `palette.rs` `PaletteState` | `input`, `scope`, `results`, `selected`, `stale`, `more`, `total_hint`, `sizes_partial`, `pinned`, `history`, `history_cursor` (private), `status`, `notice` |
+| `PaletteController` | `page`, `conn`, `programs`, `roots`, `service` |
+| `window/mod.rs` `PaletteApp` | `visible`, `shown_at`, `pending_focus`, `pending_place`, `requery`, `hotkey_label`, `hide_requested` |
+| `tachyon-ui.sqlite` | history, pins, launch frecency (`ui_db.rs`) |
+
+### Window states
+
+| # | From | Event | To | Code |
+|---|---|---|---|---|
+| P1 | process start | `--background` | hidden, `visible = false` | `window/mod.rs:67-95` |
+| P2 | process start | no `--background` | shown, `on_show` run, focus and placement pending | `window/mod.rs:84-98` |
+| P3 | hidden | `UiMsg::Show` (hotkey or second launch) | `show`: `on_show`, scope set, rebind check, `visible = true`, `Visible(true)` command | `window/mod.rs:127,177-195` |
+| P4 | hidden | `UiMsg::HotkeyConflict` | notice set, then `show` | `window/mod.rs:129-132` |
+| P5 | shown | Escape, a verb, or a double-click | `hide_requested`, then `hide`: `visible = false`, `Visible(false)` | `window/mod.rs:156-162,197-201` |
+| P6 | shown | focus lost and 400 ms since show | `hide` | `window/mod.rs:156-162` |
+| P7 | shown | `UiMsg::Show` | `show` again: input cleared, results cleared | `window/mod.rs:177` |
+
+### Input, selection, paging, history, scope
+
+| # | State | Event | Result | Code |
+|---|---|---|---|---|
+| P8 | any | typing | `on_input_edited` clears `history_cursor`, `search` runs | `ui.rs` (draw), `palette.rs:354` |
+| P9 | `selected = 0` or empty input | Up | `history_prev`: cursor 0, then older entries, input replaced, `Requery` | `palette.rs:326-338` |
+| P10 | `history_cursor` set, results empty | Down | `history_next`: newer entry, or cursor cleared and input emptied | `palette.rs:339-352` |
+| P11 | results present | Down, PageDown | selection moves; within 5 rows of the end and `more` set: `LoadMore` | `palette.rs:309-320` |
+| P12 | results present | Up, PageUp | selection moves up | `palette.rs:301-308` |
+| P13 | `more` | `LoadMore` | `page += 1`, query with `offset = results.len()`, rows appended | `palette.rs:443-449,451-493` |
+| P14 | input empty, scope chip set | Backspace | `ClearScope`, requery | `palette.rs:297`, `ui.rs` |
+| P15 | any | `show` with a scope | chip set from the Explorer folder, or cleared when none | `window/mod.rs:179`, `palette.rs:552` |
+| P16 | any | query or verb error | `notice` set; stays until the next `on_show` | `ui.rs` (draw) |
+| P17 | shown | settings hotkey differs from `hotkey_label` | rebind slot filled, hotkey thread woken (on next `show`) | `window/mod.rs:180-186` |
+| P18 | hidden | `show` | `pending_focus`: `acquire_focus` plus `ViewportCommand::Focus` on the next frame | `window/mod.rs:136-141` |
+
+### Gaps
+
+| # | Gap | Disposition |
+|---|---|---|
+| G-P1 | The palette starts with `Visible(false)`. The `Show` message is handled inside `update`, and `Visible(true)` is a viewport command sent from `update`. When the backend does not run `update` for a hidden viewport, neither runs and the palette never appears (R7). | fixed: `fix(app): show the palette from the hotkey thread` (Windows-unverified) |
+| G-P2 | `HotkeyConflict` sets `notice` and then calls `show`, whose `on_show` first line clears the notice. The conflict notice never displays. | fixed: same commit (order swapped) |
+| G-P3 | `on_show` leaves `history_cursor`, `page`, `more` and `total_hint` from the previous session. The first Up after a show continues from the old history position. | fixed: `fix(app): reset paging and history cursor on show` |
+| G-P4 | `controller.service` is read once at window start. A palette started before the service reaches `RUNNING` shows "Indexer service is stopped" for its lifetime. | fixed: `fix(app): refresh the service state on each show` (Windows-only, compile-checked) |
+| G-P5 | `prune_missing` removes ledger rows after a page is appended, so the next `LoadMore` offset (`results.len()`) is smaller than the rows consumed and can repeat rows. | harmless: only ledger rows (volume 0) whose file vanished; at worst one repeated row |
+| G-P6 | A hotkey press while the palette is visible runs `show` and clears the input (P7). | harmless: matches "open fresh each time"; the baseline gives no toggle rule |
+| G-P7 | An unparsable `hotkey` in the settings file is ignored at P17 with no notice. | harmless: the old binding stays and `tachyon hotkey set` validates |
+| G-P8 | Status (`derive_status`) is computed once per show. | harmless: the palette is open for seconds |
+| G-P9 | Down with a history entry loaded and results present moves the selection and cannot go back through history. | harmless: baseline table gives Up as the only history key when results exist |
+
+## 6. Indexer status shown to the user
+
+`derive_status` (`palette.rs:137-180`) runs on each show. Inputs: `list_volumes`, each volume's
+`offline` and `phase` meta, and the `ServiceState`. Per volume:
+
+1. `offline = 1`: counted in `offline`, skipped.
+2. `state = error`: first reason kept. `state = stale`: first reason kept.
+3. `state = indexing`, or phase `initial` or `catchup`: counted as catching up.
+
+Result precedence, first match wins:
+
+| Order | Condition | State |
+|---|---|---|
+| 1 | no volumes | `Stale("nothing is indexed yet")` |
+| 2 | any usn volume and service `Stopped` | `Stopped` |
+| 3 | an error or stale volume | `Stale(reason)` |
+| 4 | any usn volume and service `NotInstalled` | `Stale("the indexer service is not installed")` |
+| 5 | catching count above 0 | `CatchingUp { volumes }` |
+| 6 | no usn volume | `WalkOnly` |
+| 7 | otherwise | `Live` |
+
+The first match is the whole answer. `service = Unknown` falls through to the volume states.
+
+| # | Gap | Disposition |
+|---|---|---|
+| G-I1 | `error` is unreachable until R2 writes it (G-V2). | fixed with G-V2 |
+| G-I2 | `Continue` resume keeps `state = indexing` after the live hook (G-V1), so rule 5 reports CatchingUp indefinitely. | fixed with G-V1 |
+| G-I3 | With only walk volumes and a stopped service, rule 6 says `WalkOnly`; the rescans have stopped too. | harmless: the line says "no live updates", which is true |
+| G-I4 | `QueryResponse.stale` is true only for `state = stale`, not for `error`. | fixed with G-V2 (`state IN ('stale','error')`) |
+
+## 7. Query driver selection and result flags
+
+`query_with` (`query.rs:125-268`) parses the plan, then `fetch_candidates` (`query.rs:515-590`)
+chooses one driver. Everything else runs in Rust on folded strings.
+
+| Driver | Chosen when | Source | Bounded by |
+|---|---|---|---|
+| FTS | the longest name term has 3 or more characters | `tachyon_fts MATCH "<term>"` joined to `tachyon_files`, SQL filters applied before the cap | `LIMIT cap`, progress budget |
+| Fallback scan | the FTS statement returned no rows | `instr(tachyon_fold(name), term)` over `tachyon_files` | `LIMIT cap`, progress budget |
+| Short | the longest term has 1 or 2 characters | `substr(tachyon_fold(name), 1, n) = term` over `tachyon_files`, paths resolved with `resolve_frn_path` | `LIMIT cap`, progress budget |
+| Filter | no name term | `kind = 'file'` (or `kind:dir`) ordered by `mtime DESC` through the partial index | `LIMIT cap`, progress budget |
+
+`cap = clamp((offset + limit) * 8, 200, 4000)`. A page request re-runs the plan with a larger
+`offset`, so the cap grows with the page.
+
+Flags (`query.rs:174-176,250-256`):
+
+| Flag | Value |
+|---|---|
+| `capped` | fetched row count reached `cap` |
+| `stopped` | the progress handler interrupted a statement (`OperationInterrupted`) |
+| `exhausted` | false when the access filter stopped accepting early |
+| `more` | more than `offset + limit` accepted, or `capped`, or `stopped`, or not `exhausted` |
+| `total_hint` | `None` when `capped`, `stopped` or not `exhausted`; otherwise the accepted count |
+| `stale` | any volume with `state = stale` |
+| `sizes_partial` | any `volume.<id>.sizes = partial` key |
+
+| # | Gap | Disposition |
+|---|---|---|
+| G-Q1 | The fallback scan runs whenever the FTS result is empty, so every typo costs a table scan. The trigram tokenizer does not drop characters, so for ASCII terms the scan can only find rows missing from the FTS table. | fixed: `fix(core): scan after an empty FTS match only for non-ASCII terms` (R3) |
+| G-Q2 | The budget counts VM steps (150 calls of 10,000 steps), which varies with the machine and the statement. | fixed: `fix(core): bound candidate scans by wall-clock time` (R4) |
+| G-Q3 | The FTS driver returns the first `cap` matches in storage order. For a common word the exact or prefix match can lie beyond the cap and never reaches the ranker. | fixed: `fix(core): fetch exact and prefix matches before the FTS cap` (R6) |
+| G-Q4 | The progress budget also covers path resolution inside `collect_rows`, so a slow path lookup can end a scan early. | harmless: the stop is reported through `stopped` and `more` |
