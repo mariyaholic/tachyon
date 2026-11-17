@@ -109,6 +109,24 @@ pub fn find_window() -> Option<isize> {
     (!h.is_null()).then_some(h as isize)
 }
 
+/// Shows the window and takes the foreground from the calling thread. The hotkey and
+/// second-launch threads call this themselves: the window starts hidden, and a hidden viewport
+/// may not run `update`, which is where the `UiMsg::Show` message is handled. Once the window is
+/// visible, `update` runs and applies the message (`on_show`, scope, focus request).
+///
+/// Windows-unverified: needs a run on Windows to confirm that a window created hidden shows and
+/// takes focus this way.
+pub fn show_now() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
+    let Some(hwnd) = find_window() else { return };
+    place_window();
+    // SAFETY: `hwnd` came from FindWindowW a moment ago; a stale handle makes the call fail.
+    unsafe {
+        ShowWindow(hwnd as _, SW_SHOW);
+    }
+    crate::focus::acquire_focus(&mut crate::focus::WinFocus, hwnd);
+}
+
 /// Moves the window to the monitor under the cursor (F12), sized in that monitor's DPI scale.
 pub fn place_window() {
     use windows_sys::Win32::Foundation::POINT;

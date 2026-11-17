@@ -128,6 +128,7 @@ pub fn spawn(
                     let text = conflict_notice(&b.label, &owner_hint(&e));
                     eprintln!("tachyon: {e}");
                     let _ = tx2.send(UiMsg::HotkeyConflict(text));
+                    super::ui::show_now();
                     ctx2.request_repaint();
                 }
             };
@@ -138,7 +139,10 @@ pub fn spawn(
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                     if msg.message == WM_HOTKEY {
                         let scope = foreground_explorer_folder();
+                        // Queue the message first, then show the window itself: a hidden
+                        // viewport may never run `update` to pick the message up.
                         let _ = tx2.send(UiMsg::Show { scope });
+                        super::ui::show_now();
                         ctx2.request_repaint();
                     } else if msg.message == WM_REBIND {
                         let next = rebind.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -169,6 +173,7 @@ pub fn spawn(
                     break;
                 }
                 let _ = tx.send(UiMsg::Show { scope: None });
+                super::ui::show_now();
                 ctx.request_repaint();
             }
         })
