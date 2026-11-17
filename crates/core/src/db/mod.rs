@@ -52,9 +52,12 @@ pub fn open_writer(db_path: &Path, busy_timeout_ms: u64) -> Result<Connection> {
     }
 
     let is_new = !db_path.exists();
-    let conn = Connection::open(db_path).map_err(map_sqlite_err)?;
+    let mut conn = Connection::open(db_path).map_err(map_sqlite_err)?;
     conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
         .map_err(map_sqlite_err)?;
+    // `BEGIN IMMEDIATE` waits on the busy handler. A deferred transaction that reads first and
+    // writes later fails at once with Busy when another connection committed in between.
+    conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
 
     ensure_fts5_enabled(&conn)?;
     crate::fold::register(&conn).map_err(map_sqlite_err)?;

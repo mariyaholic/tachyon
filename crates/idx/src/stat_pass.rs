@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use rusqlite::{params, Connection};
 
 use tachyon_core::db::{map_sqlite_err, resolve_frn_path, set_meta};
+
+use crate::busy::retry_busy;
 use tachyon_core::exit::Result;
 use tachyon_core::fold;
 use tachyon_core::paths::{join_child_path, FrnCache};
@@ -148,7 +150,7 @@ pub fn fill_sizes(
     lister: &dyn DirLister,
     stop: &dyn Fn() -> bool,
 ) -> Result<StatReport> {
-    set_meta(conn, &sizes_key(volume_id), "partial")?;
+    retry_busy(stop, || set_meta(conn, &sizes_key(volume_id), "partial"))?;
     let mut report = StatReport::default();
     let mut stack: Vec<(i64, String)> = vec![(root_frn, mount.to_string())];
     while let Some((dir_frn, dir_path)) = stack.pop() {
@@ -189,26 +191,41 @@ pub fn fill_sizes(
         let Some(listed) = lister.list(&dir_path) else {
             continue;
         };
-        let tx = conn.transaction().map_err(map_sqlite_err)?;
-        {
-            let mut upd = tx
-                .prepare_cached(
-                    "UPDATE tachyon_files SET size = ?3
-                     WHERE volume_id = ?1 AND frn = ?2 AND (size IS NULL OR size <> ?3)",
-                )
-                .map_err(map_sqlite_err)?;
-            for e in listed.iter().filter(|e| !e.is_dir) {
-                if let Some(frn) = by_name.get(&fold::key(&e.name)) {
-                    report.sized += upd
-                        .execute(params![volume_id, frn, e.size])
-                        .map_err(map_sqlite_err)?;
-                }
+        // One short transaction per directory. A busy writer is retried, not fatal, and the pass
+        // yields the lock to the journal pump between directories.
+        report.sized += retry_busy(stop, || write_dir_sizes(conn, volume_id, &by_name, &listed))?;
+        std::thread::yield_now();
+    }
+    retry_busy(stop, || set_meta(conn, &sizes_key(volume_id), "complete"))?;
+    Ok(report)
+}
+
+/// Writes the sizes of one directory in one transaction. Returns the rows changed.
+fn write_dir_sizes(
+    conn: &mut Connection,
+    volume_id: i64,
+    by_name: &HashMap<String, i64>,
+    listed: &[ListedEntry],
+) -> Result<usize> {
+    let tx = conn.transaction().map_err(map_sqlite_err)?;
+    let mut sized = 0;
+    {
+        let mut upd = tx
+            .prepare_cached(
+                "UPDATE tachyon_files SET size = ?3
+                 WHERE volume_id = ?1 AND frn = ?2 AND (size IS NULL OR size <> ?3)",
+            )
+            .map_err(map_sqlite_err)?;
+        for e in listed.iter().filter(|e| !e.is_dir) {
+            if let Some(frn) = by_name.get(&fold::key(&e.name)) {
+                sized += upd
+                    .execute(params![volume_id, frn, e.size])
+                    .map_err(map_sqlite_err)?;
             }
         }
-        tx.commit().map_err(map_sqlite_err)?;
     }
-    set_meta(conn, &sizes_key(volume_id), "complete")?;
-    Ok(report)
+    tx.commit().map_err(map_sqlite_err)?;
+    Ok(sized)
 }
 
 /// Re-reads the size of specific files (create, extend, truncate, overwrite records).
@@ -310,6 +327,25 @@ mod tests {
         );
         m.insert(r"C:\d".to_string(), vec![entry("a.txt", 42)]);
         Fake(m)
+    }
+
+    #[test]
+    fn size_pass_survives_a_writer_that_holds_the_lock_longer_than_its_timeout() {
+        let (dir, _setup_conn, vol) = setup("busy");
+        let db = dir.join("sugu.sqlite");
+        // The size pass has a 20 ms busy timeout; the other writer holds the lock for 120 ms.
+        let mut conn = open_writer(&db, 20).unwrap();
+        let holder = crate::busy::lock_holder(db.clone(), 3, std::time::Duration::from_millis(120));
+        let rep = fill_sizes(&mut conn, vol, r"C:\", 5, &fake(), &|| false)
+            .expect("Busy is retried, not returned");
+        holder.join().unwrap();
+        assert!(!rep.cancelled);
+        assert_eq!(size_of(&conn, 101), Some(42));
+        assert_eq!(
+            get_meta(&conn, &sizes_key(vol)).unwrap().as_deref(),
+            Some("complete")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

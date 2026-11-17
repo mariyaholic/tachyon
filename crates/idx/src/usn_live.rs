@@ -14,6 +14,7 @@ use rusqlite::{params, Connection};
 use tachyon_core::db::{map_sqlite_err, record_event, set_meta};
 use tachyon_core::exit::{Error, Result};
 
+use crate::busy::retry_busy;
 use crate::stat_pass::{refresh_sizes, DirLister};
 use crate::usn::{
     apply_usn_batch_with, parse_usn_records, BatchOptions, SubtreeWalk, UsnRecord,
@@ -222,7 +223,7 @@ pub fn pump_journal(
     while !stop() {
         if !live && cursor >= live_at {
             live = true;
-            on_live(conn)?;
+            retry_busy(stop, || on_live(conn))?;
             if stop() {
                 break;
             }
@@ -244,28 +245,33 @@ pub fn pump_journal(
             } else {
                 chunk.last().map_or(cursor, |r| r.usn)
             };
-            let out = apply_usn_batch_with(
-                conn,
-                vol.volume_id,
-                vol.mount,
-                Some(vol.root_frn),
-                chunk,
-                chunk_next,
-                now(),
-                options,
-            )?;
-            if !out.size_refresh.is_empty() {
-                report.sizes_refreshed += refresh_sizes(
+            // A lost write lock rolls the whole batch back, so it can run again.
+            let out = retry_busy(stop, || {
+                apply_usn_batch_with(
                     conn,
                     vol.volume_id,
                     vol.mount,
                     Some(vol.root_frn),
-                    &out.size_refresh,
-                    lister,
-                )?;
+                    chunk,
+                    chunk_next,
+                    now(),
+                    options,
+                )
+            })?;
+            if !out.size_refresh.is_empty() {
+                report.sizes_refreshed += retry_busy(stop, || {
+                    refresh_sizes(
+                        conn,
+                        vol.volume_id,
+                        vol.mount,
+                        Some(vol.root_frn),
+                        &out.size_refresh,
+                        lister,
+                    )
+                })?;
             }
             for w in &out.subtree_walks {
-                report.subtrees_walked += walk(conn, w)?;
+                report.subtrees_walked += retry_busy(stop, || walk(conn, w))?;
             }
         }
         cursor = next;
@@ -917,6 +923,109 @@ mod tests {
             went_live, 1,
             "live hook fires once, after the cursor reaches the tail"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pump_and_size_pass_write_concurrently_without_busy_failures() {
+        use crate::stat_pass::fill_sizes;
+        let dir = std::env::temp_dir().join(format!("tachyon-pump3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tree")).unwrap();
+        let db = dir.join("sugu.sqlite");
+        // Pump connection and size-pass connection, both with a 15 ms busy timeout.
+        let mut pump_conn = open_writer(&db, 15).unwrap();
+        let mut size_conn = open_writer(&db, 15).unwrap();
+        let vol =
+            upsert_volume(&pump_conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        // Many small directories for the size pass to walk, many batches for the pump.
+        for d in 0..150 {
+            size_conn
+                .execute(
+                    "INSERT INTO tachyon_files VALUES (?1, ?2, 5, ?3, 1, 'dir', NULL, 1, 0)",
+                    params![vol, 1000 + d, format!("dir{d}")],
+                )
+                .unwrap();
+            size_conn
+                .execute(
+                    "INSERT INTO tachyon_files VALUES (?1, ?2, ?3, 'f.txt', 2, 'file', NULL, 1, 0)",
+                    params![vol, 20_000 + d, 1000 + d],
+                )
+                .unwrap();
+        }
+        // Every pass sees a new size, so every directory transaction writes.
+        struct Changing(std::sync::atomic::AtomicI64);
+        impl DirLister for Changing {
+            fn list(&self, _dir: &str) -> Option<Vec<ListedEntry>> {
+                let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(vec![ListedEntry {
+                    name: "f.txt".into(),
+                    is_dir: false,
+                    size: n,
+                }])
+            }
+        }
+        let lister = Changing(std::sync::atomic::AtomicI64::new(1));
+        let reads: Vec<(i64, Vec<UsnRecord>)> = (0..60)
+            .map(|i| {
+                (
+                    1000 + i,
+                    vec![rec(
+                        5000 + i,
+                        5,
+                        900 + i,
+                        USN_REASON_FILE_CREATE,
+                        0,
+                        &format!("n{i}.txt"),
+                    )],
+                )
+            })
+            .collect();
+        let stop_flag = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let sizes = s.spawn(|| {
+                // Repeat the pass so it overlaps the pump for the whole run.
+                while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    fill_sizes(&mut size_conn, vol, r"C:\", 5, &lister, &|| false)
+                        .expect("size pass must not fail with Busy");
+                }
+            });
+            // A third writer holds the lock past both busy timeouts.
+            let holder =
+                crate::busy::lock_holder(db.clone(), 6, std::time::Duration::from_millis(60));
+            let mut src = Script(reads);
+            let target = LiveVolume {
+                volume_id: vol,
+                mount: r"C:\",
+                root_frn: 5,
+            };
+            let rep = pump_journal(
+                &mut pump_conn,
+                &target,
+                0,
+                &mut src,
+                &BatchOptions::default(),
+                &SizeFake,
+                &mut |_, _| Ok(0),
+                0,
+                &mut |_| Ok(()),
+                &|| false,
+                &|| 7,
+            )
+            .expect("pump must not fail with Busy");
+            holder.join().unwrap();
+            stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            sizes.join().unwrap();
+            assert_eq!(rep.reads, 60);
+        });
+        let n: i64 = pump_conn
+            .query_row(
+                "SELECT COUNT(*) FROM tachyon_files WHERE name LIKE 'n%.txt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 60);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
