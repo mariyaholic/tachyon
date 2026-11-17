@@ -4,6 +4,9 @@ pub mod actions;
 pub mod autostart;
 pub mod hotkey;
 pub mod palette;
+pub mod scope;
+#[cfg(windows)]
+pub mod shell;
 pub mod theme;
 pub mod tray;
 
@@ -77,6 +80,20 @@ pub enum Command {
     Open { target: String },
     /// Reveal a result in Explorer by path or "(volume_id:frn)" id
     Reveal { target: String },
+    /// Open a result elevated (UAC prompt)
+    Runas { target: String },
+    /// Copy a result's full path, or with --file the file itself, to the clipboard
+    Copy {
+        target: String,
+        #[arg(long)]
+        file: bool,
+    },
+    /// List the open-with handlers for a result, or open it with --handler <name>
+    OpenWith {
+        target: String,
+        #[arg(long)]
+        handler: Option<String>,
+    },
     /// Report volume modes, counts, and index staleness
     Status {
         #[arg(long)]
@@ -292,6 +309,28 @@ fn dispatch(cli: Cli) -> Result<Exit> {
         Command::Reveal { target } => {
             let p = resolve_target_path(&paths.db, cfg.busy_timeout_ms, &target)?;
             execute_verb(Verb::Reveal, &p)?;
+            Ok(Exit::Ok)
+        }
+        Command::Runas { target } => {
+            let p = resolve_target_path(&paths.db, cfg.busy_timeout_ms, &target)?;
+            execute_verb(Verb::RunAsAdmin, &p)?;
+            Ok(Exit::Ok)
+        }
+        Command::Copy { target, file } => {
+            let p = resolve_target_path(&paths.db, cfg.busy_timeout_ms, &target)?;
+            execute_verb(if file { Verb::CopyFile } else { Verb::CopyPath }, &p)?;
+            Ok(Exit::Ok)
+        }
+        Command::OpenWith { target, handler } => {
+            let p = resolve_target_path(&paths.db, cfg.busy_timeout_ms, &target)?;
+            match handler {
+                Some(h) => actions::invoke_open_with(&p, &h)?,
+                None => {
+                    for h in actions::list_open_with(&p)? {
+                        println!("{}", h.ui_name);
+                    }
+                }
+            }
             Ok(Exit::Ok)
         }
         Command::Status { probe, json } => {
