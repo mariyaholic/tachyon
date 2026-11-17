@@ -13,3 +13,4 @@ pub mod programs;
 pub mod query;
 pub mod query_lang;
 pub mod rank;
+pub mod ui_db;

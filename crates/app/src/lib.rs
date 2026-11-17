@@ -113,6 +113,8 @@ pub enum Command {
 #[derive(Debug, Clone)]
 pub struct WipeReport {
     pub removed_bytes: u64,
+    /// `tachyon-ui.sqlite` (launch counts, history, pins) existed and was removed too.
+    pub removed_ui_ledger: bool,
     pub rebuild_estimate_note: String,
 }
 
@@ -127,7 +129,19 @@ pub fn wipe_database(db_path: &Path, yes: bool) -> Result<WipeReport> {
     let wal = PathBuf::from(format!("{}-wal", db_path.display()));
     let shm = PathBuf::from(format!("{}-shm", db_path.display()));
 
-    for candidate in [db_path, wal.as_path(), shm.as_path()] {
+    let ui = db_path.with_file_name(tachyon_core::ui_db::UI_DB_FILE);
+    let ui_wal = PathBuf::from(format!("{}-wal", ui.display()));
+    let ui_shm = PathBuf::from(format!("{}-shm", ui.display()));
+    let removed_ui_ledger = ui.exists();
+
+    for candidate in [
+        db_path,
+        wal.as_path(),
+        shm.as_path(),
+        ui.as_path(),
+        ui_wal.as_path(),
+        ui_shm.as_path(),
+    ] {
         if candidate.exists() {
             let len = std::fs::metadata(candidate).map(|m| m.len()).unwrap_or(0);
             std::fs::remove_file(candidate).map_err(|source| Error::Io {
@@ -140,6 +154,7 @@ pub fn wipe_database(db_path: &Path, yes: bool) -> Result<WipeReport> {
 
     Ok(WipeReport {
         removed_bytes,
+        removed_ui_ledger,
         rebuild_estimate_note:
             "Next index requires full rebuild (< 8 s per 1M names in usn mode, ~45-90 s in walk mode)"
                 .to_string(),
@@ -345,6 +360,12 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                 paths.db.display(),
                 report.rebuild_estimate_note
             );
+            if report.removed_ui_ledger {
+                println!(
+                    "also removed {} (launch counts, query history and pins)",
+                    paths.ui_db.display()
+                );
+            }
             Ok(Exit::Ok)
         }
         Command::Probe { json } => run_probe(&paths, &cfg, json || true),

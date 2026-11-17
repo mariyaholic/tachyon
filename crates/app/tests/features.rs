@@ -138,3 +138,18 @@ fn programs_load_from_the_index_under_roots() {
     assert_eq!(names, vec!["Word.lnk", "tool.exe"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wipe_removes_the_ui_ledger_too() {
+    let dir = temp_dir("wipe-ui");
+    let db = dir.join("sugu.sqlite");
+    drop(open_writer(&db, 2000).unwrap());
+    let ui = dir.join(tachyon_core::ui_db::UI_DB_FILE);
+    let ledger = tachyon_core::ui_db::UiLedger::open(&ui).unwrap();
+    ledger.record_launch(r"C:\a.txt", 1).unwrap();
+    drop(ledger);
+    let report = tachyon::wipe_database(&db, true).unwrap();
+    assert!(report.removed_ui_ledger);
+    assert!(!db.exists() && !ui.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
