@@ -188,3 +188,13 @@ fn why_exit_codes_and_hotkey_set_round_trip() {
     assert_eq!(bad.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(windows))]
+#[test]
+fn palette_without_arguments_is_unsupported_off_windows() {
+    let dir = temp_dir("no-args");
+    let out = tachyon(&dir.join("home"), &[]);
+    assert_eq!(out.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("requires Windows"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

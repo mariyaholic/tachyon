@@ -22,6 +22,58 @@ pub struct ServiceStatus {
     pub last_cursor: i64,
 }
 
+/// What the palette's status line needs to know about the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceState {
+    NotInstalled,
+    Stopped,
+    Running,
+    Unknown,
+}
+
+/// Queries the service control manager (Windows); `Unknown` elsewhere.
+#[cfg(windows)]
+pub fn query_service_state() -> ServiceState {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_STATUS,
+    };
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    let name: Vec<u16> = SERVICE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: handles are closed on every path; buffers are valid.
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return ServiceState::Unknown;
+        }
+        let svc = OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS);
+        let state = if svc.is_null() {
+            ServiceState::NotInstalled
+        } else {
+            let mut st: SERVICE_STATUS = std::mem::zeroed();
+            let r = if QueryServiceStatus(svc, &mut st) == 0 {
+                ServiceState::Unknown
+            } else if st.dwCurrentState == SERVICE_RUNNING {
+                ServiceState::Running
+            } else {
+                ServiceState::Stopped
+            };
+            CloseServiceHandle(svc);
+            r
+        };
+        CloseServiceHandle(scm);
+        state
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_service_state() -> ServiceState {
+    ServiceState::Unknown
+}
+
 /// Command line the service control manager launches: the quoted exe, then `service-run`.
 pub fn service_command_line(bin_path: &str) -> String {
     format!("\"{bin_path}\" service-run")

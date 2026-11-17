@@ -183,3 +183,22 @@ pub fn class_name(hwnd: HWND) -> String {
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
+
+/// Starts a drag-and-drop of `path` out of the palette (`SHDoDragDrop`). Returns when the drop
+/// ends. Runs the OLE modal loop on the calling (UI) thread.
+pub fn drag_out(hwnd: isize, path: &Path) -> Result<()> {
+    use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK};
+    use windows::Win32::UI::Shell::SHDoDragDrop;
+    let data = data_object_for(path)?;
+    // SAFETY: `data` is live; a null drop source selects the shell's default.
+    unsafe {
+        SHDoDragDrop(
+            Some(HWND(hwnd as *mut _)),
+            &data,
+            None::<&IDropSource>,
+            DROPEFFECT_COPY | DROPEFFECT_LINK,
+        )
+    }
+    .map(|_| ())
+    .map_err(|e| com_err("SHDoDragDrop", e))
+}

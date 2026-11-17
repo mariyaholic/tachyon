@@ -1,36 +1,847 @@
-//! Read-only resident palette state (single query input, result list, three verbs).
+//! Palette model (F13, F15, F18, F22, F27) and the controller that wires it to the index, the
+//! ui ledger and the verbs. Everything here is pure or testable without a window.
+
+use std::collections::HashSet;
+use std::path::Path;
 
 use rusqlite::Connection;
 
+use tachyon_core::access::{platform_filter, AccessCache, PlatformProbe};
+use tachyon_core::config::ConfigCache;
+use tachyon_core::db::{get_meta, list_volumes, open_readonly};
 use tachyon_core::exit::Result;
-use tachyon_core::query::{query_index, QueryFilter, QueryResultRow};
+use tachyon_core::fold;
+use tachyon_core::paths::Paths;
+use tachyon_core::programs::{load_programs, roots as program_roots, ProgramEnv, ProgramRoot};
+use tachyon_core::query::{query_with, QueryContext, QueryFilter, QueryResponse, QueryResultRow};
+use tachyon_core::ui_db::{query_key, UiLedger, LAUNCH_CANDIDATES};
+use tachyon_idx::service::ServiceState;
 
-#[derive(Debug, Default)]
+use crate::actions::{execute_verb, Verb};
+
+/// Rows from the end of the loaded page at which the next page is requested.
+pub const LOAD_MORE_MARGIN: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Enter,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Backspace,
+    Escape,
+    Char(char),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Mods {
+    pub const NONE: Mods = Mods {
+        ctrl: false,
+        shift: false,
+        alt: false,
+    };
+    pub const CTRL: Mods = Mods {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+    pub const SHIFT: Mods = Mods {
+        ctrl: false,
+        shift: true,
+        alt: false,
+    };
+    pub const CTRL_SHIFT: Mods = Mods {
+        ctrl: true,
+        shift: true,
+        alt: false,
+    };
+}
+
+/// What the UI must do after a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    None,
+    Open,
+    Reveal,
+    RunAsAdmin,
+    OpenWith,
+    CopyPath,
+    CopyFile,
+    TogglePin,
+    /// History moved: the input text changed, run the query again.
+    Requery,
+    LoadMore,
+    ClearScope,
+    Hide,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexerState {
+    Live,
+    CatchingUp { volumes: usize },
+    WalkOnly,
+    Stale { reason: String },
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexerStatus {
+    pub state: IndexerState,
+    pub offline: usize,
+}
+
+impl IndexerStatus {
+    pub fn line(&self) -> String {
+        let base = match &self.state {
+            IndexerState::Live => "Index is live".to_string(),
+            IndexerState::CatchingUp { volumes } => {
+                format!("Catching up on {volumes} volume{}", plural(*volumes))
+            }
+            IndexerState::WalkOnly => "Walk mode only, no live updates".to_string(),
+            IndexerState::Stale { reason } => format!("Index may be behind: {reason}"),
+            IndexerState::Stopped => "Indexer service is stopped".to_string(),
+        };
+        if self.offline > 0 {
+            format!(
+                "{base}; {} drive{} offline",
+                self.offline,
+                plural(self.offline)
+            )
+        } else {
+            base
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.state == IndexerState::Live
+    }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// Derives the status from `tachyon_volumes`, the `volume.<id>.*` meta keys and the service
+/// state.
+pub fn derive_status(conn: &Connection, service: ServiceState) -> Result<IndexerStatus> {
+    let vols = list_volumes(conn)?;
+    let mut offline = 0;
+    let mut catching = 0;
+    let mut error: Option<String> = None;
+    let mut stale: Option<String> = None;
+    for v in &vols {
+        let off = get_meta(conn, &format!("volume.{}.offline", v.id))?.as_deref() == Some("1");
+        if off {
+            offline += 1;
+            continue;
+        }
+        let phase = get_meta(conn, &format!("volume.{}.phase", v.id))?;
+        match v.state.as_str() {
+            "error" => error = error.or(Some(format!("indexing error on {}", v.mount))),
+            "stale" => stale = stale.or(Some(format!("{} is stale", v.mount))),
+            "indexing" => catching += 1,
+            _ if matches!(phase.as_deref(), Some("initial" | "catchup")) => catching += 1,
+            _ => {}
+        }
+    }
+    let active: Vec<_> = vols.iter().collect();
+    let has_usn = active.iter().any(|v| v.mode == "usn");
+    let state = if vols.is_empty() {
+        IndexerState::Stale {
+            reason: "nothing is indexed yet".to_string(),
+        }
+    } else if has_usn && service == ServiceState::Stopped {
+        IndexerState::Stopped
+    } else if let Some(reason) = error.or(stale) {
+        IndexerState::Stale { reason }
+    } else if has_usn && service == ServiceState::NotInstalled {
+        IndexerState::Stale {
+            reason: "the indexer service is not installed".to_string(),
+        }
+    } else if catching > 0 {
+        IndexerState::CatchingUp { volumes: catching }
+    } else if !has_usn {
+        IndexerState::WalkOnly
+    } else {
+        IndexerState::Live
+    };
+    Ok(IndexerStatus { state, offline })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub folder: String,
+    pub label: String,
+}
+
+#[derive(Debug)]
 pub struct PaletteState {
-    pub query: String,
+    pub input: String,
+    pub scope: Option<Scope>,
+    pub results: Vec<QueryResultRow>,
     pub selected: usize,
     pub stale: bool,
-    pub results: Vec<QueryResultRow>,
+    pub more: bool,
+    pub total_hint: Option<usize>,
+    pub sizes_partial: bool,
+    pub pinned: HashSet<String>,
+    pub history: Vec<String>,
+    history_cursor: Option<usize>,
+    pub status: IndexerStatus,
+    pub notice: Option<String>,
+}
+
+impl Default for PaletteState {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            scope: None,
+            results: Vec::new(),
+            selected: 0,
+            stale: false,
+            more: false,
+            total_hint: None,
+            sizes_partial: false,
+            pinned: HashSet::new(),
+            history: Vec::new(),
+            history_cursor: None,
+            status: IndexerStatus {
+                state: IndexerState::Live,
+                offline: 0,
+            },
+            notice: None,
+        }
+    }
 }
 
 impl PaletteState {
-    pub fn update_query(&mut self, conn: &Connection, text: &str, limit: usize) -> Result<()> {
-        self.query = text.to_string();
-        let resp = query_index(
-            conn,
-            text,
-            &QueryFilter {
-                limit,
-                ..Default::default()
-            },
-        )?;
+    pub fn selected_result(&self) -> Option<&QueryResultRow> {
+        self.results.get(self.selected)
+    }
+
+    /// Replaces (or with `append`, extends) the result list.
+    pub fn apply_response(&mut self, resp: QueryResponse, append: bool) {
         self.stale = resp.stale;
-        self.results = resp.results;
-        self.selected = 0;
+        self.more = resp.more;
+        self.total_hint = resp.total_hint;
+        self.sizes_partial = resp.sizes_partial;
+        if append {
+            self.results.extend(resp.results);
+        } else {
+            self.results = resp.results;
+            self.selected = 0;
+        }
+    }
+
+    /// "12 results", "50+ results", "No results". The UI announces this after each query (F23).
+    pub fn count_text(&self) -> String {
+        let n = self.results.len();
+        if n == 0 {
+            return "No results".to_string();
+        }
+        match (self.total_hint, self.more) {
+            (Some(t), _) => format!("{t} result{}", plural(t)),
+            (None, true) => format!("{n}+ results"),
+            (None, false) => format!("{n} result{}", plural(n)),
+        }
+    }
+
+    pub fn status_line(&self) -> String {
+        self.status.line()
+    }
+
+    /// Text for an empty result list: says so when the index may be behind.
+    pub fn empty_text(&self) -> Option<String> {
+        if !self.results.is_empty() || self.input.trim().is_empty() {
+            return None;
+        }
+        Some(if self.status.is_live() {
+            "No matches".to_string()
+        } else {
+            format!(
+                "No matches. The index may be behind ({})",
+                self.status.line()
+            )
+        })
+    }
+
+    pub fn is_pinned(&self, row: &QueryResultRow) -> bool {
+        self.pinned.contains(&fold::path_key(&row.path))
+    }
+
+    /// Pure key handling. Selection and history movement apply here; the returned command is what
+    /// the caller still has to perform.
+    pub fn handle_key(&mut self, key: Key, mods: Mods) -> Command {
+        match (key, mods) {
+            (Key::Escape, _) => Command::Hide,
+            (Key::Enter, m) if m.ctrl => Command::Reveal,
+            (Key::Enter, m) if m.shift => Command::RunAsAdmin,
+            (Key::Enter, _) => Command::Open,
+            (Key::Char(c), m) if m.ctrl && m.shift && c.eq_ignore_ascii_case(&'c') => {
+                Command::CopyFile
+            }
+            (Key::Char(c), m) if m.ctrl && c.eq_ignore_ascii_case(&'c') => Command::CopyPath,
+            (Key::Char(c), m) if m.ctrl && c.eq_ignore_ascii_case(&'o') => Command::OpenWith,
+            (Key::Char(c), m) if m.ctrl && c.eq_ignore_ascii_case(&'p') => Command::TogglePin,
+            (Key::Backspace, _) if self.input.is_empty() && self.scope.is_some() => {
+                Command::ClearScope
+            }
+            (Key::Up, _) if self.input.is_empty() || self.selected == 0 => self.history_prev(),
+            (Key::Up, _) => {
+                self.selected -= 1;
+                Command::None
+            }
+            (Key::PageUp, _) => {
+                self.selected = self.selected.saturating_sub(8);
+                Command::None
+            }
+            (Key::Down, _) | (Key::PageDown, _) => {
+                if self.history_cursor.is_some() && self.results.is_empty() {
+                    return self.history_next();
+                }
+                let step = if key == Key::PageDown { 8 } else { 1 };
+                let last = self.results.len().saturating_sub(1);
+                self.selected = (self.selected + step).min(last);
+                if self.more && self.selected + LOAD_MORE_MARGIN >= self.results.len() {
+                    Command::LoadMore
+                } else {
+                    Command::None
+                }
+            }
+            _ => Command::None,
+        }
+    }
+
+    fn history_prev(&mut self) -> Command {
+        if self.history.is_empty() {
+            return Command::None;
+        }
+        let next = match self.history_cursor {
+            None => 0,
+            Some(i) => (i + 1).min(self.history.len() - 1),
+        };
+        self.history_cursor = Some(next);
+        self.input = self.history[next].clone();
+        Command::Requery
+    }
+
+    fn history_next(&mut self) -> Command {
+        match self.history_cursor {
+            Some(0) | None => {
+                self.history_cursor = None;
+                self.input.clear();
+            }
+            Some(i) => {
+                self.history_cursor = Some(i - 1);
+                self.input = self.history[i - 1].clone();
+            }
+        }
+        Command::Requery
+    }
+
+    /// Typing leaves history navigation.
+    pub fn on_input_edited(&mut self) {
+        self.history_cursor = None;
+    }
+}
+
+/// Runs verbs. Tests substitute a recorder.
+pub trait VerbRunner {
+    fn run(&mut self, verb: Verb, path: &Path) -> Result<()>;
+}
+
+pub struct RealRunner;
+
+impl VerbRunner for RealRunner {
+    fn run(&mut self, verb: Verb, path: &Path) -> Result<()> {
+        execute_verb(verb, path)
+    }
+}
+
+/// Owns the connections and caches behind one palette window.
+pub struct PaletteController {
+    pub paths: Paths,
+    pub config: ConfigCache,
+    pub state: PaletteState,
+    pub ledger: Option<UiLedger>,
+    conn: Option<Connection>,
+    access: AccessCache<PlatformProbe>,
+    programs: Vec<QueryResultRow>,
+    roots: Vec<ProgramRoot>,
+    page: usize,
+    pub env: ProgramEnv,
+    pub service: ServiceState,
+}
+
+impl PaletteController {
+    pub fn new(paths: Paths, config: ConfigCache, env: ProgramEnv) -> Self {
+        let ledger = UiLedger::open(&paths.ui_db).ok();
+        Self {
+            paths,
+            config,
+            state: PaletteState::default(),
+            ledger,
+            conn: None,
+            access: platform_filter(),
+            programs: Vec::new(),
+            roots: Vec::new(),
+            page: 0,
+            env,
+            service: ServiceState::Unknown,
+        }
+    }
+
+    /// Called each time the palette is shown: reloads settings when the file changed, reopens the
+    /// read-only index, refreshes the program list, history and status.
+    pub fn on_show(&mut self) {
+        self.state.notice = None;
+        if let Err(e) = self.config.reload_if_changed() {
+            self.state.notice = Some(format!("settings not reloaded: {e}"));
+        }
+        self.conn = open_readonly(&self.paths.db, self.config.config.busy_timeout_ms).ok();
+        self.roots = program_roots(&self.env);
+        self.programs = self
+            .conn
+            .as_ref()
+            .and_then(|c| load_programs(c, &self.roots).ok())
+            .unwrap_or_default();
+        if let Some(l) = &self.ledger {
+            self.state.history = l.history(200).unwrap_or_default();
+        }
+        if let Some(c) = &self.conn {
+            if let Ok(s) = derive_status(c, self.service) {
+                self.state.status = s;
+            }
+        }
+        self.state.input.clear();
+        self.state.results.clear();
+        self.state.selected = 0;
+    }
+
+    fn now() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    /// Runs the query for the current input (first page).
+    pub fn search(&mut self) -> Result<()> {
+        self.page = 0;
+        self.run_query(false)
+    }
+
+    /// Fetches the next page when the list is near its end.
+    pub fn load_more(&mut self) -> Result<()> {
+        if !self.state.more {
+            return Ok(());
+        }
+        self.page += 1;
+        self.run_query(true)
+    }
+
+    fn run_query(&mut self, append: bool) -> Result<()> {
+        let Some(conn) = self.conn.as_ref() else {
+            self.state.results.clear();
+            return Ok(());
+        };
+        let cfg = &self.config.config;
+        let limit = cfg.max_results;
+        let now = Self::now();
+        let mut extras = self.programs.clone();
+        let (frecency, pins) = match &self.ledger {
+            Some(l) => {
+                for p in l.recent_launch_paths(LAUNCH_CANDIDATES).unwrap_or_default() {
+                    extras.push(ledger_row(&p));
+                }
+                for p in l.pinned_paths(&self.state.input).unwrap_or_default() {
+                    extras.push(ledger_row(&p));
+                }
+                (
+                    l.frecency_map(now).unwrap_or_default(),
+                    l.pin_keys(&self.state.input).unwrap_or_default(),
+                )
+            }
+            None => Default::default(),
+        };
+        self.state.pinned = pins.clone();
+        let mut ctx = QueryContext {
+            extras,
+            program_roots: self.roots.clone(),
+            frecency,
+            pins,
+            access: Some(&mut self.access),
+            ..Default::default()
+        };
+        let offset = if append { self.state.results.len() } else { 0 };
+        let filter = QueryFilter {
+            limit,
+            offset,
+            root: self.state.scope.as_ref().map(|s| s.folder.clone()),
+            show_hidden: cfg.show_hidden,
+            ..Default::default()
+        };
+        let resp = query_with(conn, &self.state.input, &filter, &mut ctx)?;
+        self.state.apply_response(resp, append);
+        self.prune_missing();
         Ok(())
     }
 
-    pub fn selected_result(&self) -> Option<&QueryResultRow> {
-        self.results.get(self.selected)
+    /// Drops ledger-sourced rows (no volume) whose file is gone, and forgets them.
+    fn prune_missing(&mut self) {
+        let gone: Vec<String> = self
+            .state
+            .results
+            .iter()
+            .filter(|r| r.volume_id == 0 && !Path::new(&r.path).exists())
+            .map(|r| r.path.clone())
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        if let Some(l) = &self.ledger {
+            let _ = l.forget_paths(&gone);
+        }
+        self.state.results.retain(|r| !gone.contains(&r.path));
+        self.state.selected = self
+            .state
+            .selected
+            .min(self.state.results.len().saturating_sub(1));
+    }
+
+    /// Performs a verb on the selected result. Launches record history and frecency.
+    pub fn perform(&mut self, cmd: Command, runner: &mut dyn VerbRunner) -> Result<()> {
+        let Some(row) = self.state.selected_result().cloned() else {
+            return Ok(());
+        };
+        let path = Path::new(&row.path).to_path_buf();
+        let (verb, launch) = match cmd {
+            Command::Open => (Verb::Open, true),
+            Command::RunAsAdmin => (Verb::RunAsAdmin, true),
+            Command::OpenWith => (Verb::OpenWith, true),
+            Command::Reveal => (Verb::Reveal, false),
+            Command::CopyPath => (Verb::CopyPath, false),
+            Command::CopyFile => (Verb::CopyFile, false),
+            Command::TogglePin => {
+                if let Some(l) = &self.ledger {
+                    l.toggle_pin(&self.state.input, &row.path, Self::now())?;
+                    self.search()?;
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        runner.run(verb, &path)?;
+        if launch {
+            if let Some(l) = &self.ledger {
+                l.record_launch(&row.path, Self::now())?;
+                l.record_query(&self.state.input, Self::now())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_scope(&mut self, folder: Option<String>) {
+        self.state.scope = folder.map(|f| Scope {
+            label: crate::scope::chip_label(&f),
+            folder: f,
+        });
+    }
+}
+
+fn ledger_row(path: &str) -> QueryResultRow {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_string();
+    QueryResultRow {
+        volume_id: 0,
+        frn: 0,
+        name,
+        path: path.to_string(),
+        kind: "file".to_string(),
+        size: None,
+        mtime: None,
+        attrs: 0,
+    }
+}
+
+/// The folded key under which pins for the current input are stored.
+pub fn pin_key_of(input: &str) -> String {
+    query_key(input)
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use super::*;
+    use tachyon_core::db::{open_writer, set_meta, upsert_volume};
+
+    fn row(name: &str) -> QueryResultRow {
+        ledger_row(&format!(r"C:\x\{name}"))
+    }
+
+    fn resp(n: usize, more: bool, total: Option<usize>) -> QueryResponse {
+        QueryResponse {
+            stale: false,
+            results: (0..n).map(|i| row(&format!("f{i}"))).collect(),
+            offset: 0,
+            more,
+            total_hint: total,
+            sizes_partial: false,
+            filtered_by_access: 0,
+        }
+    }
+
+    #[test]
+    fn key_table() {
+        let mut s = PaletteState::default();
+        s.input = "x".into();
+        s.apply_response(resp(3, false, Some(3)), false);
+        let k = |s: &mut PaletteState, key, m| s.handle_key(key, m);
+        assert_eq!(k(&mut s, Key::Enter, Mods::NONE), Command::Open);
+        assert_eq!(k(&mut s, Key::Enter, Mods::CTRL), Command::Reveal);
+        assert_eq!(k(&mut s, Key::Enter, Mods::SHIFT), Command::RunAsAdmin);
+        assert_eq!(k(&mut s, Key::Char('o'), Mods::CTRL), Command::OpenWith);
+        assert_eq!(k(&mut s, Key::Char('c'), Mods::CTRL), Command::CopyPath);
+        assert_eq!(
+            k(&mut s, Key::Char('C'), Mods::CTRL_SHIFT),
+            Command::CopyFile
+        );
+        assert_eq!(k(&mut s, Key::Char('p'), Mods::CTRL), Command::TogglePin);
+        assert_eq!(k(&mut s, Key::Escape, Mods::NONE), Command::Hide);
+        assert_eq!(k(&mut s, Key::Char('z'), Mods::NONE), Command::None);
+    }
+
+    #[test]
+    fn selection_moves_and_clamps() {
+        let mut s = PaletteState::default();
+        s.input = "x".into();
+        s.apply_response(resp(3, false, Some(3)), false);
+        s.handle_key(Key::Down, Mods::NONE);
+        s.handle_key(Key::Down, Mods::NONE);
+        s.handle_key(Key::Down, Mods::NONE);
+        assert_eq!(s.selected, 2);
+        assert_eq!(s.handle_key(Key::Up, Mods::NONE), Command::None);
+        assert_eq!(s.selected, 1);
+    }
+
+    #[test]
+    fn down_near_the_end_requests_the_next_page() {
+        let mut s = PaletteState::default();
+        s.input = "x".into();
+        s.apply_response(resp(20, true, None), false);
+        for _ in 0..10 {
+            assert_eq!(s.handle_key(Key::Down, Mods::NONE), Command::None);
+        }
+        let mut loads = 0;
+        for _ in 0..6 {
+            if s.handle_key(Key::Down, Mods::NONE) == Command::LoadMore {
+                loads += 1;
+            }
+        }
+        assert!(loads >= 1);
+        s.apply_response(resp(20, false, Some(40)), true);
+        assert_eq!(s.results.len(), 40);
+        assert_eq!(s.count_text(), "40 results");
+    }
+
+    #[test]
+    fn history_walks_back_and_forward() {
+        let mut s = PaletteState::default();
+        s.history = vec!["newest".into(), "older".into(), "oldest".into()];
+        assert_eq!(s.handle_key(Key::Up, Mods::NONE), Command::Requery);
+        assert_eq!(s.input, "newest");
+        // first row selected: Up again goes further back
+        assert_eq!(s.handle_key(Key::Up, Mods::NONE), Command::Requery);
+        assert_eq!(s.input, "older");
+        s.handle_key(Key::Up, Mods::NONE);
+        s.handle_key(Key::Up, Mods::NONE);
+        assert_eq!(s.input, "oldest", "clamped at the oldest");
+        assert_eq!(s.handle_key(Key::Down, Mods::NONE), Command::Requery);
+        assert_eq!(s.input, "older");
+        s.on_input_edited();
+        s.input = "typed".into();
+        s.apply_response(resp(2, false, Some(2)), false);
+        s.selected = 1;
+        assert_eq!(
+            s.handle_key(Key::Up, Mods::NONE),
+            Command::None,
+            "moves selection"
+        );
+        assert_eq!(s.selected, 0);
+    }
+
+    #[test]
+    fn backspace_on_empty_input_clears_the_scope_chip() {
+        let mut s = PaletteState::default();
+        assert_eq!(s.handle_key(Key::Backspace, Mods::NONE), Command::None);
+        s.scope = Some(Scope {
+            folder: r"C:\a".into(),
+            label: "C:\\a".into(),
+        });
+        assert_eq!(
+            s.handle_key(Key::Backspace, Mods::NONE),
+            Command::ClearScope
+        );
+        s.input = "x".into();
+        assert_eq!(s.handle_key(Key::Backspace, Mods::NONE), Command::None);
+    }
+
+    #[test]
+    fn count_text_and_empty_text() {
+        let mut s = PaletteState::default();
+        s.input = "zzz".into();
+        assert_eq!(s.count_text(), "No results");
+        assert_eq!(s.empty_text().as_deref(), Some("No matches"));
+        s.status = IndexerStatus {
+            state: IndexerState::CatchingUp { volumes: 2 },
+            offline: 1,
+        };
+        assert!(s.empty_text().unwrap().contains("may be behind"));
+        assert_eq!(s.status_line(), "Catching up on 2 volumes; 1 drive offline");
+        s.apply_response(resp(50, true, None), false);
+        assert_eq!(s.count_text(), "50+ results");
+        assert!(s.empty_text().is_none());
+    }
+
+    fn db(label: &str) -> (std::path::PathBuf, Connection) {
+        let dir = std::env::temp_dir().join(format!("tachyon-pal-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = open_writer(&dir.join("sugu.sqlite"), 2000).unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn status_derivation() {
+        let (dir, conn) = db("status");
+        assert!(matches!(
+            derive_status(&conn, ServiceState::Running).unwrap().state,
+            IndexerState::Stale { .. }
+        ));
+        let v = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        let st = |svc| derive_status(&conn, svc).unwrap();
+        assert_eq!(st(ServiceState::Running).state, IndexerState::Live);
+        assert_eq!(st(ServiceState::Stopped).state, IndexerState::Stopped);
+        assert!(matches!(
+            st(ServiceState::NotInstalled).state,
+            IndexerState::Stale { .. }
+        ));
+        set_meta(&conn, &format!("volume.{v}.phase"), "catchup").unwrap();
+        assert_eq!(
+            st(ServiceState::Running).state,
+            IndexerState::CatchingUp { volumes: 1 }
+        );
+        set_meta(&conn, &format!("volume.{v}.phase"), "live").unwrap();
+        let w = upsert_volume(&conn, r"E:\", Some(2), "walk", None, Some(1), "idle").unwrap();
+        set_meta(&conn, &format!("volume.{w}.offline"), "1").unwrap();
+        let s = st(ServiceState::Running);
+        assert_eq!((s.state, s.offline), (IndexerState::Live, 1));
+        conn.execute("UPDATE tachyon_volumes SET state='error' WHERE id=?1", [v])
+            .unwrap();
+        assert!(matches!(
+            st(ServiceState::Running).state,
+            IndexerState::Stale { .. }
+        ));
+        conn.execute("DELETE FROM tachyon_volumes WHERE id=?1", [v])
+            .unwrap();
+        conn.execute("UPDATE tachyon_volumes SET state='idle'", [])
+            .unwrap();
+        let s = st(ServiceState::NotInstalled);
+        assert_eq!(s.state, IndexerState::WalkOnly);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct Recorder(Vec<(Verb, String)>);
+    impl VerbRunner for Recorder {
+        fn run(&mut self, verb: Verb, path: &Path) -> Result<()> {
+            self.0.push((verb, path.to_string_lossy().into_owned()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn controller_searches_ranks_by_launches_pins_and_records() {
+        let (dir, conn) = db("ctl");
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        for n in ["notes_a.txt", "notes_b.txt"] {
+            std::fs::write(tree.join(n), b"x").unwrap();
+        }
+        let mut conn = conn;
+        tachyon_idx::walk::walk_directory(
+            &mut conn,
+            &tree,
+            &tachyon_idx::walk::WalkOptions::default(),
+            1,
+        )
+        .unwrap();
+        drop(conn);
+        let paths = Paths::from_home(dir.clone());
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut c = PaletteController::new(paths, cfg, ProgramEnv::default());
+        c.on_show();
+        c.state.input = "notes".into();
+        c.search().unwrap();
+        assert_eq!(c.state.results.len(), 2);
+        let first = c.state.results[0].path.clone();
+        let second = c.state.results[1].path.clone();
+
+        // launching the second raises it above the first next time
+        c.state.selected = 1;
+        let mut rec = Recorder(Vec::new());
+        c.perform(Command::Open, &mut rec).unwrap();
+        assert_eq!(rec.0, vec![(Verb::Open, second.clone())]);
+        c.search().unwrap();
+        assert_eq!(c.state.results[0].path, second);
+
+        // copy does not count as a launch; pin beats frecency
+        c.state.selected = 1;
+        c.perform(Command::CopyPath, &mut rec).unwrap();
+        c.perform(Command::TogglePin, &mut rec).unwrap();
+        assert_eq!(c.state.results[0].path, first);
+        assert!(c.state.is_pinned(&c.state.results[0]));
+
+        // history was recorded and shows on the next show
+        c.on_show();
+        assert_eq!(c.state.history, vec!["notes"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scope_chip_limits_results() {
+        let (dir, mut conn) = db("scope");
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(tree.join("a")).unwrap();
+        std::fs::create_dir_all(tree.join("b")).unwrap();
+        std::fs::write(tree.join("a/item.txt"), b"x").unwrap();
+        std::fs::write(tree.join("b/item.txt"), b"x").unwrap();
+        tachyon_idx::walk::walk_directory(
+            &mut conn,
+            &tree,
+            &tachyon_idx::walk::WalkOptions::default(),
+            1,
+        )
+        .unwrap();
+        drop(conn);
+        let paths = Paths::from_home(dir.clone());
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut c = PaletteController::new(paths, cfg, ProgramEnv::default());
+        c.on_show();
+        c.state.input = "item".into();
+        c.set_scope(Some(tree.join("a").to_string_lossy().into_owned()));
+        c.search().unwrap();
+        assert_eq!(c.state.results.len(), 1);
+        assert!(c.state.results[0].path.contains("a"));
+        c.set_scope(None);
+        c.search().unwrap();
+        assert_eq!(c.state.results.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

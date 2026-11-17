@@ -1,0 +1,450 @@
+//! Painting and key routing for the palette window. Colours come from `theme.rs` only.
+
+use std::cell::Cell;
+
+use eframe::egui::{
+    self, text::LayoutJob, Align, Color32, FontData, FontDefinitions, FontFamily, FontId, Id, Key,
+    Modifiers, Sense, Stroke, TextFormat, Vec2,
+};
+
+use tachyon_core::config::ThemeSetting;
+use tachyon_core::query::QueryResultRow;
+use tachyon_core::query_lang;
+
+use crate::palette::{Command, Key as PKey, Mods, PaletteController};
+use crate::scope;
+use crate::text::{ellipsize_middle, match_spans};
+use crate::theme::{self, Rgb};
+
+const ROW_HEIGHT: f32 = 40.0;
+
+fn c(rgb: Rgb) -> Color32 {
+    Color32::from_rgb(rgb.0, rgb.1, rgb.2)
+}
+
+/// Installs visuals and installed Windows fonts. The first installed canon face wins; Segoe UI
+/// and Meiryo (Japanese) are the fallbacks the theme names.
+pub fn install_style(ctx: &egui::Context, setting: ThemeSetting) {
+    let _kind = theme::resolve_theme(setting, system_uses_light_theme());
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = c(theme::BG_GROUND);
+    v.window_fill = c(theme::BG_PANEL);
+    v.extreme_bg_color = c(theme::BG_INPUT);
+    v.faint_bg_color = c(theme::BG_PANEL);
+    v.override_text_color = Some(c(theme::TEXT));
+    v.selection.bg_fill = c(theme::GOLD).gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0_f32, c(theme::GOLD));
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, c(theme::LINE));
+    v.widgets.inactive.bg_fill = c(theme::BG_PANEL_2);
+    v.widgets.hovered.bg_fill = c(theme::BG_PANEL_2);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, c(theme::LINE_STRONG));
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, c(theme::GOLD));
+    v.error_fg_color = c(theme::LINING);
+    ctx.set_visuals(v);
+
+    let mut fonts = FontDefinitions::default();
+    for (name, file) in [
+        ("segoe", r"C:\Windows\Fonts\segoeui.ttf"),
+        ("meiryo", r"C:\Windows\Fonts\meiryo.ttc"),
+    ] {
+        if let Ok(bytes) = std::fs::read(file) {
+            fonts.font_data.insert(
+                name.to_string(),
+                std::sync::Arc::new(FontData::from_owned(bytes)),
+            );
+            for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+                fonts
+                    .families
+                    .entry(fam)
+                    .or_default()
+                    .push(name.to_string());
+            }
+        }
+    }
+    if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+        if let Some(pos) = list.iter().position(|n| n == "segoe") {
+            let f = list.remove(pos);
+            list.insert(0, f);
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// `AppsUseLightTheme` from the registry: `Some(true)` for light apps.
+pub fn system_uses_light_theme() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let key: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let name: Vec<u16> = "AppsUseLightTheme"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data = 0u32;
+    let mut size = 4u32;
+    // SAFETY: strings are NUL-terminated; `data` holds `size` bytes.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (rc == 0).then_some(data != 0)
+}
+
+pub fn find_window() -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let title: Vec<u16> = super::WINDOW_TITLE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `title` is NUL-terminated.
+    let h = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    (!h.is_null()).then_some(h as isize)
+}
+
+/// Moves the window to the monitor under the cursor (F12), sized in that monitor's DPI scale.
+pub fn place_window() {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, SetWindowPos, HWND_TOPMOST, SWP_SHOWWINDOW,
+    };
+
+    let Some(hwnd) = find_window() else { return };
+    // SAFETY: out-pointers are valid for the calls; the monitor handle comes from the OS.
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut info) == 0 {
+            return;
+        }
+        let (mut dx, mut dy) = (96u32, 96u32);
+        GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let scale = dx as f32 / 96.0;
+        let work = crate::placement::Rect {
+            left: info.rcWork.left,
+            top: info.rcWork.top,
+            right: info.rcWork.right,
+            bottom: info.rcWork.bottom,
+        };
+        let logical = (
+            crate::placement::LOGICAL_WIDTH,
+            crate::placement::LOGICAL_HEIGHT,
+        );
+        let (x, y) = crate::placement::place(work, logical, scale);
+        SetWindowPos(
+            hwnd as _,
+            HWND_TOPMOST,
+            x,
+            y,
+            (logical.0 * scale).round() as i32,
+            (logical.1 * scale).round() as i32,
+            SWP_SHOWWINDOW,
+        );
+    }
+}
+
+fn consume(ctx: &egui::Context, ctl: &mut PaletteController) -> Command {
+    let table: [(Modifiers, Key, PKey, Mods); 15] = [
+        (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::C,
+            PKey::Char('c'),
+            Mods::CTRL_SHIFT,
+        ),
+        (Modifiers::CTRL, Key::C, PKey::Char('c'), Mods::CTRL),
+        (Modifiers::CTRL, Key::O, PKey::Char('o'), Mods::CTRL),
+        (Modifiers::CTRL, Key::P, PKey::Char('p'), Mods::CTRL),
+        (Modifiers::CTRL, Key::Enter, PKey::Enter, Mods::CTRL),
+        (Modifiers::SHIFT, Key::Enter, PKey::Enter, Mods::SHIFT),
+        (Modifiers::NONE, Key::Enter, PKey::Enter, Mods::NONE),
+        (Modifiers::NONE, Key::ArrowUp, PKey::Up, Mods::NONE),
+        (Modifiers::NONE, Key::ArrowDown, PKey::Down, Mods::NONE),
+        (Modifiers::NONE, Key::PageUp, PKey::PageUp, Mods::NONE),
+        (Modifiers::NONE, Key::PageDown, PKey::PageDown, Mods::NONE),
+        (Modifiers::NONE, Key::Escape, PKey::Escape, Mods::NONE),
+        (Modifiers::NONE, Key::Backspace, PKey::Backspace, Mods::NONE),
+        (Modifiers::NONE, Key::Tab, PKey::Down, Mods::NONE),
+        (Modifiers::SHIFT, Key::Tab, PKey::Up, Mods::NONE),
+    ];
+    let state = &mut ctl.state;
+    let mut out = Command::None;
+    ctx.input_mut(|i| {
+        for (m, k, pk, pm) in table {
+            // Backspace only belongs to the chip when the input is empty; otherwise the text
+            // field keeps it.
+            if pk == PKey::Backspace && !(state.input.is_empty() && state.scope.is_some()) {
+                continue;
+            }
+            if i.consume_key(m, k) {
+                let cmd = state.handle_key(pk, pm);
+                if cmd != Command::None {
+                    out = cmd;
+                    break;
+                }
+            }
+        }
+    });
+    out
+}
+
+thread_local! {
+    static DRAG_STARTED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn draw(ctx: &egui::Context, ctl: &mut PaletteController, requery: &mut bool, hide: &mut bool) {
+    let prev_selected = ctl.state.selected;
+    let cmd = consume(ctx, ctl);
+    let mut run_search = std::mem::take(requery);
+    match cmd {
+        Command::None => {}
+        Command::Hide => *hide = true,
+        Command::Requery => run_search = true,
+        Command::ClearScope => {
+            ctl.set_scope(None);
+            run_search = true;
+        }
+        Command::LoadMore => {
+            if let Err(e) = ctl.load_more() {
+                ctl.state.notice = Some(e.to_string());
+            }
+        }
+        verb => {
+            let mut runner = super::runner();
+            match ctl.perform(verb, &mut runner) {
+                Ok(()) if verb != Command::TogglePin => *hide = true,
+                Ok(()) => {}
+                Err(e) => ctl.state.notice = Some(e.to_string()),
+            }
+        }
+    }
+
+    let frame = egui::Frame::new()
+        .fill(c(theme::BG_GROUND))
+        .stroke(Stroke::new(1.0_f32, c(theme::LINE_STRONG)))
+        .inner_margin(12.0);
+    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+        if let Some(n) = ctl.state.notice.clone() {
+            ui.colored_label(c(theme::LINING), n);
+        }
+        ui.horizontal(|ui| {
+            if let Some(s) = &ctl.state.scope {
+                ui.label(
+                    egui::RichText::new(format!("in {}", s.label))
+                        .color(c(theme::LAVENDER))
+                        .background_color(c(theme::BG_PANEL_2)),
+                );
+            }
+            let id = Id::new("search");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut ctl.state.input)
+                    .id(id)
+                    .hint_text("Search")
+                    .desired_width(f32::INFINITY)
+                    .font(FontId::proportional(18.0)),
+            );
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Search")
+            });
+            ui.memory_mut(|m| m.request_focus(id));
+            if resp.changed() {
+                ctl.state.on_input_edited();
+                run_search = true;
+            }
+        });
+        if run_search {
+            if let Err(e) = ctl.search() {
+                ctl.state.notice = Some(e.to_string());
+            }
+        }
+        ui.add_space(6.0);
+
+        let footer_h = 22.0;
+        let list_h = (ui.available_height() - footer_h).max(60.0);
+        let plan = query_lang::parse(&ctl.state.input);
+        let mut clicked: Option<(usize, bool)> = None;
+        egui::ScrollArea::vertical()
+            .max_height(list_h)
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                if let Some(t) = ctl.state.empty_text() {
+                    ui.colored_label(c(theme::MUTED), t);
+                }
+                for (i, row) in ctl.state.results.iter().enumerate() {
+                    let selected = i == ctl.state.selected;
+                    let pinned = ctl.state.is_pinned(row);
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), ROW_HEIGHT),
+                        Sense::click_and_drag(),
+                    );
+                    paint_row(ui, rect, row, &plan, selected, pinned);
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            format!(
+                                "{}, {}",
+                                row.name,
+                                tachyon_core::access::parent_dir(&row.path)
+                            ),
+                        )
+                    });
+                    if selected && ctl.state.selected != prev_selected {
+                        resp.scroll_to_me(Some(Align::Center));
+                    }
+                    if resp.clicked() {
+                        clicked = Some((i, resp.double_clicked()));
+                    }
+                    if resp.double_clicked() {
+                        clicked = Some((i, true));
+                    }
+                    drag_out_if_needed(ui, &resp, row);
+                }
+            });
+        if let Some((i, open)) = clicked {
+            ctl.state.selected = i;
+            if open {
+                let mut runner = super::runner();
+                match ctl.perform(Command::Open, &mut runner) {
+                    Ok(()) => *hide = true,
+                    Err(e) => ctl.state.notice = Some(e.to_string()),
+                }
+            }
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(ctl.state.status_line())
+                    .color(c(theme::MUTED))
+                    .small(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let mut count = ctl.state.count_text();
+                if ctl.state.sizes_partial {
+                    count.push_str(" (sizes still loading)");
+                }
+                let r = ui.label(egui::RichText::new(count).color(c(theme::MUTED)).small());
+                ctx.accesskit_node_builder(r.id, |b| b.set_live(egui::accesskit::Live::Polite));
+            });
+        });
+    });
+}
+
+fn drag_out_if_needed(ui: &egui::Ui, resp: &egui::Response, row: &QueryResultRow) {
+    let released = ui.input(|i| i.pointer.any_released());
+    if released {
+        DRAG_STARTED.with(|d| d.set(false));
+    }
+    if !resp.dragged() || DRAG_STARTED.with(Cell::get) {
+        return;
+    }
+    let far = ui.input(
+        |i| match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+            (Some(a), Some(b)) => (a - b).length() > 8.0,
+            _ => false,
+        },
+    );
+    if far {
+        DRAG_STARTED.with(|d| d.set(true));
+        if let Some(hwnd) = find_window() {
+            let _ = crate::shell::drag_out(hwnd, std::path::Path::new(&row.path));
+        }
+    }
+}
+
+fn paint_row(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    row: &QueryResultRow,
+    plan: &query_lang::QueryPlan,
+    selected: bool,
+    pinned: bool,
+) {
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 4.0, c(theme::BG_PANEL_2));
+        let bar = egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height()));
+        p.rect_filled(bar, 1.0, c(theme::GOLD));
+    }
+    let left = rect.left() + 12.0;
+
+    let mut job = LayoutJob::default();
+    let mut at = 0;
+    let base = TextFormat {
+        font_id: FontId::proportional(15.0),
+        color: c(theme::TEXT),
+        ..Default::default()
+    };
+    let hit = TextFormat {
+        color: c(theme::GOLD_BRIGHT),
+        underline: Stroke::new(1.0_f32, c(theme::GOLD)),
+        ..base.clone()
+    };
+    for r in match_spans(&row.name, plan) {
+        if r.start > at {
+            job.append(&row.name[at..r.start], 0.0, base.clone());
+        }
+        job.append(&row.name[r.clone()], 0.0, hit.clone());
+        at = r.end;
+    }
+    if at < row.name.len() {
+        job.append(&row.name[at..], 0.0, base);
+    }
+    job.wrap.max_rows = 1;
+    job.wrap.max_width = (rect.width() - 190.0).max(60.0);
+    let galley = ui.fonts(|f| f.layout_job(job));
+    p.galley(egui::pos2(left, rect.top() + 3.0), galley, c(theme::TEXT));
+
+    let folder = tachyon_core::access::parent_dir(&row.path);
+    let chars = ((rect.width() - 200.0) / 6.5).max(12.0) as usize;
+    p.text(
+        egui::pos2(left, rect.bottom() - 4.0),
+        Align2::LEFT_BOTTOM,
+        ellipsize_middle(folder, chars),
+        FontId::proportional(11.5),
+        c(theme::MUTED),
+    );
+
+    let mut right = rect.right() - 8.0;
+    let mut put = |text: String, color: Rgb| {
+        let r = p.text(
+            egui::pos2(right, rect.center().y),
+            Align2::RIGHT_CENTER,
+            text,
+            FontId::proportional(11.5),
+            c(color),
+        );
+        right = r.left() - 10.0;
+    };
+    if let Some(m) = row
+        .mtime
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+    {
+        put(m.format("%Y-%m-%d").to_string(), theme::MUTED);
+    }
+    if let Some(s) = row.size.filter(|_| row.kind != "dir") {
+        put(crate::human_size(s), theme::MUTED);
+    }
+    if tachyon_core::attrs::is_cloud_placeholder(row.attrs) {
+        put("cloud".to_string(), theme::LAVENDER);
+    }
+    if pinned {
+        put("pinned".to_string(), theme::GOLD);
+    }
+    let _ = scope::EXPLORER_CLASS;
+}
+
+use egui::Align2;

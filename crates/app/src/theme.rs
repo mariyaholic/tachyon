@@ -54,6 +54,22 @@ pub const MUTED: Rgb = Rgb(0x97, 0x90, 0x8f);
 pub const FONT_BODY: &[&str] = &["Outfit", "Segoe UI"];
 pub const FONT_MONO: &[&str] = &["JetBrains Mono", "Cascadia Mono", "Consolas"];
 
+/// Theme the palette paints with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeKind {
+    Dark,
+}
+
+/// Resolves the `theme` setting against the system preference (`AppsUseLightTheme`). Only the
+/// dark canon tokens exist, so every input resolves to dark until canon light tokens are added to
+/// this file (baseline D4). `system_light` is read so the call sites are already in place.
+pub fn resolve_theme(
+    _setting: tachyon_core::config::ThemeSetting,
+    _system_light: Option<bool>,
+) -> ThemeKind {
+    ThemeKind::Dark
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +81,16 @@ mod tests {
             assert!(contrast(MUTED, bg) >= 4.5, "muted on {bg:?}");
             assert!(contrast(GOLD, bg) >= 4.5, "gold on {bg:?}");
             assert!(contrast(PLATINUM, bg) >= 7.0, "platinum on {bg:?}");
+        }
+    }
+
+    #[test]
+    fn every_theme_input_resolves_to_dark_until_light_tokens_exist() {
+        use tachyon_core::config::ThemeSetting::{Dark, System};
+        for s in [System, Dark] {
+            for l in [None, Some(true), Some(false)] {
+                assert_eq!(resolve_theme(s, l), ThemeKind::Dark);
+            }
         }
     }
 

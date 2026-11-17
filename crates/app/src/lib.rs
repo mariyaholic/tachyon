@@ -2,13 +2,18 @@
 
 pub mod actions;
 pub mod autostart;
+pub mod focus;
 pub mod hotkey;
 pub mod palette;
+pub mod placement;
 pub mod scope;
 #[cfg(windows)]
 pub mod shell;
+pub mod text;
 pub mod theme;
 pub mod tray;
+#[cfg(windows)]
+pub mod window;
 
 use chrono::Utc;
 use clap::{Parser, Subcommand};
@@ -223,12 +228,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
     }
 
     let Some(cmd) = cli.command else {
-        println!(
-            "tachyon palette ready (hotkey={}; read-only ledger={})",
-            cfg.hotkey,
-            paths.db.display()
-        );
-        return Ok(Exit::Ok);
+        return run_palette(&paths, &cfg, cli.background);
     };
 
     match cmd {
@@ -485,6 +485,21 @@ fn dispatch(cli: Cli) -> Result<Exit> {
         }
         Command::Probe { json } => run_probe(&paths, &cfg, json || true),
     }
+}
+
+#[cfg(windows)]
+fn run_palette(paths: &Paths, _cfg: &Config, background: bool) -> Result<Exit> {
+    let cache = tachyon_core::config::ConfigCache::load(&paths.config)?;
+    window::run(paths.clone(), cache, background)?;
+    Ok(Exit::Ok)
+}
+
+/// The palette window is Windows only (baseline D3); the CLI verbs work everywhere.
+#[cfg(not(windows))]
+fn run_palette(_paths: &Paths, _cfg: &Config, _background: bool) -> Result<Exit> {
+    Err(Error::Unsupported(
+        "the palette window requires Windows; use `tachyon query` here".to_string(),
+    ))
 }
 
 fn parse_sort(raw: &str) -> Result<SortKey> {
