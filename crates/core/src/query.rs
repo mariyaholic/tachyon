@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use rusqlite::types::Value;
 use rusqlite::{params_from_iter, Connection, ErrorCode};
@@ -32,10 +33,22 @@ use crate::rank::{
 };
 
 pub const DEFAULT_LIMIT: usize = 50;
-/// VM steps between progress-handler calls.
+/// VM steps between progress-handler calls when the budget counts calls.
 const PROGRESS_INTERVAL: i32 = 10_000;
-/// Default scan budget in progress-handler calls (about 1.5 million VM steps).
-pub const DEFAULT_SCAN_BUDGET_CALLS: u32 = 150;
+/// VM steps between progress-handler calls when the budget is wall-clock time.
+const TIME_PROGRESS_INTERVAL: i32 = 1_000;
+/// Default wall-clock budget for the candidate statements of one query. A statement that runs out
+/// returns the rows found so far and the response says `more`.
+pub const DEFAULT_SCAN_BUDGET: Duration = Duration::from_millis(15);
+
+/// How long candidate statements may run.
+#[derive(Debug, Clone, Copy)]
+enum Budget {
+    /// Until this instant, shared by every statement of the query.
+    Until(Instant),
+    /// Progress-handler calls per statement (tests).
+    Calls(u32),
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SortKey {
@@ -103,7 +116,10 @@ pub struct QueryContext<'a> {
     pub access: Option<&'a mut dyn AccessFilter>,
     /// Override for `dm:` parsing; `None` uses the machine clock.
     pub date: Option<DateCtx>,
-    /// Override of the short/filter scan budget, in progress-handler calls.
+    /// Override of the wall-clock scan budget. `None` uses [`DEFAULT_SCAN_BUDGET`].
+    pub scan_budget: Option<Duration>,
+    /// Override of the scan budget in progress-handler calls of 10,000 VM steps each. It takes
+    /// precedence over `scan_budget` and makes a run repeatable in tests.
     pub scan_budget_calls: Option<u32>,
 }
 
@@ -165,7 +181,10 @@ pub fn query_with(
     };
     let show_hidden = filter.show_hidden || plan.hidden;
     let cap = ((offset + limit).saturating_mul(8)).clamp(200, 4_000) as i64;
-    let budget = ctx.scan_budget_calls.unwrap_or(DEFAULT_SCAN_BUDGET_CALLS);
+    let budget = match ctx.scan_budget_calls {
+        Some(n) => Budget::Calls(n),
+        None => Budget::Until(Instant::now() + ctx.scan_budget.unwrap_or(DEFAULT_SCAN_BUDGET)),
+    };
 
     let volumes: HashMap<i64, VolumeRow> =
         list_volumes(conn)?.into_iter().map(|v| (v.id, v)).collect();
@@ -518,7 +537,7 @@ fn fetch_candidates(
     show_hidden: bool,
     offline: &[i64],
     cap: i64,
-    budget_calls: u32,
+    budget: Budget,
     volumes: &HashMap<i64, VolumeRow>,
 ) -> Result<Fetched> {
     let w = sql_filters(plan, show_hidden, offline);
@@ -538,7 +557,7 @@ fn fetch_candidates(
              JOIN tachyon_files f ON f.volume_id = fts.volume_id AND f.frn = fts.frn
              WHERE tachyon_fts MATCH ?{extra} LIMIT ?"
         );
-        let got = run_rows(conn, &sql, args, None, budget_calls, volumes)?;
+        let got = run_rows(conn, &sql, args, None, budget, volumes)?;
         if !got.rows.is_empty() {
             return Ok(got);
         }
@@ -556,7 +575,7 @@ fn fetch_candidates(
              FROM tachyon_files f
              WHERE instr(tachyon_fold(f.name), ?) > 0{extra} LIMIT ?"
         );
-        return run_rows(conn, &sql, args, Some(()), budget_calls, volumes);
+        return run_rows(conn, &sql, args, Some(()), budget, volumes);
     }
 
     let mut conds = w.conds.clone();
@@ -584,7 +603,7 @@ fn fetch_candidates(
         "SELECT f.volume_id, f.frn, f.parent_frn, f.name, f.kind, f.size, f.mtime, f.attrs
          FROM tachyon_files f{where_sql}{order} LIMIT ?"
     );
-    run_rows(conn, &sql, args, Some(()), budget_calls, volumes)
+    run_rows(conn, &sql, args, Some(()), budget, volumes)
 }
 
 /// Runs a candidate statement under the progress budget. `scan` is `Some` for `tachyon_files`
@@ -594,17 +613,27 @@ fn run_rows(
     sql: &str,
     args: Vec<Value>,
     scan: Option<()>,
-    budget_calls: u32,
+    budget: Budget,
     volumes: &HashMap<i64, VolumeRow>,
 ) -> Result<Fetched> {
-    let mut calls = 0u32;
-    conn.progress_handler(
-        PROGRESS_INTERVAL,
-        Some(move || {
-            calls += 1;
-            calls > budget_calls
-        }),
-    );
+    match budget {
+        Budget::Calls(limit) => {
+            let mut calls = 0u32;
+            conn.progress_handler(
+                PROGRESS_INTERVAL,
+                Some(move || {
+                    calls += 1;
+                    calls > limit
+                }),
+            );
+        }
+        Budget::Until(deadline) => {
+            conn.progress_handler(
+                TIME_PROGRESS_INTERVAL,
+                Some(move || Instant::now() >= deadline),
+            );
+        }
+    }
     let out = collect_rows(conn, sql, args, scan.is_some(), volumes);
     conn.progress_handler(0, None::<fn() -> bool>);
     out
@@ -979,6 +1008,26 @@ mod tests {
         let mut ctx = QueryContext::default();
         let r = query_with(&c, "x59", &QueryFilter::default(), &mut ctx).unwrap();
         assert!(!r.results.is_empty());
+        // A wall-clock budget that is already spent stops the scan at its first check.
+        let mut ctx = QueryContext {
+            scan_budget: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        let r = query_with(&c, "zz", &QueryFilter::default(), &mut ctx).unwrap();
+        assert!(r.more, "a spent time budget reports more");
+        assert!(r.total_hint.is_none());
+        // A generous one lets the same scan finish.
+        let mut ctx = QueryContext {
+            scan_budget: Some(Duration::from_secs(30)),
+            ..Default::default()
+        };
+        let wide = QueryFilter {
+            limit: 2000,
+            ..Default::default()
+        };
+        let r = query_with(&c, "x5", &wide, &mut ctx).unwrap();
+        assert!(!r.more);
+        assert_eq!(r.total_hint, Some(1111));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

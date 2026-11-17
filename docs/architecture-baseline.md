@@ -373,8 +373,8 @@ silent, ambiguous or could not be followed as written.
 - **Filter driver.** Queries with no name word list `kind = 'file'` rows through the partial `mtime`
   index; directories appear only with `kind:dir`.
 - **Short and filter drivers resolve paths** with `resolve_frn_path` because `tachyon_fts.path` is
-  unindexed and cannot be joined from `tachyon_files` without a scan. The scan budget is 150
-  progress-handler calls of 10,000 VM steps.
+  unindexed and cannot be joined from `tachyon_files` without a scan. The scan budget is 15 ms of
+  wall-clock time per query, checked every 1,000 VM steps (`QueryContext::scan_budget`).
 - **Extras (programs, ledger entries)** take part only in name-only queries (no `ext:`, `size:`,
   `dm:`, `kind:` or path operators), because they carry no size or date.
 - **Pins and `tachyon-ui.sqlite`.** Pinned and recently launched paths are offered to the query as
