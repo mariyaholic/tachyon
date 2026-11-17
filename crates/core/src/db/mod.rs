@@ -57,6 +57,7 @@ pub fn open_writer(db_path: &Path, busy_timeout_ms: u64) -> Result<Connection> {
         .map_err(map_sqlite_err)?;
 
     ensure_fts5_enabled(&conn)?;
+    crate::fold::register(&conn).map_err(map_sqlite_err)?;
     if is_new {
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .map_err(map_sqlite_err)?;
@@ -87,6 +88,7 @@ pub fn open_readonly(db_path: &Path, busy_timeout_ms: u64) -> Result<Connection>
     conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
         .map_err(map_sqlite_err)?;
     ensure_fts5_enabled(&conn)?;
+    crate::fold::register(&conn).map_err(map_sqlite_err)?;
     conn.execute_batch(
         "PRAGMA query_only = 1;
          PRAGMA cache_size = -2048;",

@@ -142,6 +142,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
     let paths = Paths::resolve(&env)?;
     paths.ensure_dirs()?;
     let cfg = Config::load(&paths.config)?;
+    cfg.report_unknown(&mut std::collections::BTreeSet::new());
 
     if cli.probe {
         return run_probe(&paths, &cfg, true);
@@ -222,6 +223,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                     &root,
                     &WalkOptions {
                         excludes: merged_excludes,
+                        default_excludes: cfg.default_excludes,
                         follow_links: follow_links || cfg.follow_links,
                         limit,
                         rebuild,

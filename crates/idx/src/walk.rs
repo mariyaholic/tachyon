@@ -6,13 +6,17 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use tachyon_core::db::{map_sqlite_err, upsert_volume};
+use tachyon_core::excludes::Excludes;
 use tachyon_core::exit::{Error, Result};
+use tachyon_core::fold;
 
 pub const WALK_QUEUE_BATCH_LIMIT: usize = 64;
 
 #[derive(Debug, Clone, Default)]
 pub struct WalkOptions {
     pub excludes: Vec<String>,
+    /// Apply `tachyon_core::excludes::DEFAULT` in addition to `excludes` (F10).
+    pub default_excludes: bool,
     pub follow_links: bool,
     pub limit: Option<usize>,
     pub rebuild: bool,
@@ -54,6 +58,7 @@ pub fn walk_directory(
         .map_err(map_sqlite_err)?;
     }
 
+    let matcher = Excludes::new(options.excludes.clone(), options.default_excludes);
     let mut queue: VecDeque<(PathBuf, i64, i64)> = VecDeque::with_capacity(WALK_QUEUE_BATCH_LIMIT);
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let root_frn = 1i64;
@@ -84,7 +89,11 @@ pub fn walk_directory(
             let name = entry.file_name().to_string_lossy().into_owned();
             let path_str = path.to_string_lossy().into_owned();
 
-            if is_excluded(&name, &path_str, &options.excludes) {
+            let rel = path
+                .strip_prefix(root)
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| path_str.clone());
+            if matcher.is_excluded(&name, &path_str, &rel) {
                 skipped_excluded += 1;
                 continue;
             }
@@ -131,6 +140,7 @@ pub fn walk_directory(
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64);
+            let attrs = file_attributes(&meta);
             let size = if kind == "file" {
                 Some(meta.len() as i64)
             } else {
@@ -139,15 +149,26 @@ pub fn walk_directory(
 
             tx.execute(
                 "INSERT INTO tachyon_files (volume_id, frn, parent_frn, name, depth, kind, size, mtime, attrs)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(volume_id, frn) DO UPDATE SET
                    parent_frn = excluded.parent_frn,
                    name = excluded.name,
                    depth = excluded.depth,
                    kind = excluded.kind,
                    size = excluded.size,
-                   mtime = excluded.mtime",
-                params![volume_id, frn, dir_frn, name, depth + 1, kind, size, mtime],
+                   mtime = excluded.mtime,
+                   attrs = excluded.attrs",
+                params![
+                    volume_id,
+                    frn,
+                    dir_frn,
+                    name,
+                    depth + 1,
+                    kind,
+                    size,
+                    mtime,
+                    attrs
+                ],
             )
             .map_err(map_sqlite_err)?;
 
@@ -158,7 +179,7 @@ pub fn walk_directory(
             .map_err(map_sqlite_err)?;
             tx.execute(
                 "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES (?1, ?2, ?3, ?4)",
-                params![name, path_str, volume_id, frn],
+                params![fold::nfc(&name), path_str, volume_id, frn],
             )
             .map_err(map_sqlite_err)?;
 
@@ -211,48 +232,21 @@ pub fn stable_walk_id(mount: &str, path: &str) -> i64 {
     }
 }
 
+/// User-glob exclusion check kept for callers that have no default-exclude context.
 pub fn is_excluded(name: &str, full_path: &str, excludes: &[String]) -> bool {
-    let name_lower = name.to_ascii_lowercase();
-    let path_lower = full_path.replace('\\', "/").to_ascii_lowercase();
-
-    for raw_pat in excludes {
-        let pat = raw_pat.trim().replace('\\', "/").to_ascii_lowercase();
-        if pat.is_empty() {
-            continue;
-        }
-        if glob_match(&pat, &name_lower) || glob_match(&pat, &path_lower) {
-            return true;
-        }
-    }
-    false
+    Excludes::new(excludes.to_vec(), false).is_excluded(name, full_path, "")
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
+/// Real `FILE_ATTRIBUTE_*` bits on Windows; 0 elsewhere (F10).
+#[cfg(windows)]
+fn file_attributes(meta: &std::fs::Metadata) -> i64 {
+    use std::os::windows::fs::MetadataExt;
+    i64::from(meta.file_attributes())
+}
 
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_p = Some(pi);
-            star_t = ti;
-            pi += 1;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+#[cfg(not(windows))]
+fn file_attributes(_meta: &std::fs::Metadata) -> i64 {
+    0
 }
 
 #[cfg(windows)]

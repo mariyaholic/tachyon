@@ -56,6 +56,7 @@ fn run(cli: IdxCli) -> tachyon_core::exit::Result<()> {
     let paths = Paths::resolve(&env)?;
     paths.ensure_dirs()?;
     let cfg = Config::load(&paths.config)?;
+    cfg.report_unknown(&mut std::collections::BTreeSet::new());
     let mut conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
 
     match cli.command {
@@ -75,6 +76,7 @@ fn run(cli: IdxCli) -> tachyon_core::exit::Result<()> {
                     &root,
                     &WalkOptions {
                         excludes: merged_excludes,
+                        default_excludes: cfg.default_excludes,
                         follow_links: follow_links || cfg.follow_links,
                         limit,
                         rebuild,

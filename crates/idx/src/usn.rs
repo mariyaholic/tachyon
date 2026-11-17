@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use tachyon_core::db::{map_sqlite_err, record_event, resolve_frn_path};
 use tachyon_core::exit::{Error, Result};
+use tachyon_core::fold;
 use tachyon_core::paths::FrnCache;
 
 pub const USN_REASON_DATA_OVERWRITE: u32 = 0x0000_0001;
@@ -272,7 +273,7 @@ pub fn apply_usn_batch(
         .map_err(map_sqlite_err)?;
         tx.execute(
             "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES (?1, ?2, ?3, ?4)",
-            params![rec.name, full_path, volume_id, rec.frn],
+            params![fold::nfc(&rec.name), full_path, volume_id, rec.frn],
         )
         .map_err(map_sqlite_err)?;
 
@@ -322,7 +323,7 @@ pub fn apply_usn_batch(
             .map_err(map_sqlite_err)?;
             tx.execute(
                 "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES (?1, ?2, ?3, ?4)",
-                params![child_name, new_path, volume_id, child_frn],
+                params![fold::nfc(&child_name), new_path, volume_id, child_frn],
             )
             .map_err(map_sqlite_err)?;
         }
