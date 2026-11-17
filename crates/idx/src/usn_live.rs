@@ -533,6 +533,17 @@ pub mod win {
     }
 }
 
+/// Sets a flag when dropped.
+#[cfg(windows)]
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+#[cfg(windows)]
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Runs one USN volume until `stop`: resume decision, initial load or catch-up, then the live
 /// loop. Access denied on the volume handle falls back to walk mode for that volume.
 #[cfg(windows)]
@@ -607,7 +618,11 @@ pub fn run_usn_volume(
     };
     let mount = entry.mount.as_str();
 
+    // Set when the pump returns, by any path, so the scope does not wait for a long size pass. An
+    // interrupted pass leaves `sizes = partial` and the next run starts it again.
+    let size_stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| -> Result<()> {
+        let _stop_sizes = StopOnDrop(&size_stop);
         let start = if resume == Resume::Fresh {
             set_phase(&conn, vol, "initial")?;
             let captured = info.next_usn;
@@ -626,12 +641,15 @@ pub fn run_usn_volume(
         let sizes_done = get_meta(&conn, &sizes_key(vol))?.as_deref() == Some("complete");
         if resume == Resume::Fresh || !sizes_done {
             let (db2, busy) = (db.to_path_buf(), cfg.busy_timeout_ms);
+            let size_stop = &size_stop;
             scope.spawn(move || {
                 lower_thread_priority();
                 if let Ok(mut c2) = open_writer(&db2, busy) {
-                    let _ = fill_sizes(&mut c2, vol, mount, root, &FindLister, &|| {
-                        stop.is_stopped()
-                    });
+                    let cancel =
+                        || stop.is_stopped() || size_stop.load(std::sync::atomic::Ordering::SeqCst);
+                    if let Err(e) = fill_sizes(&mut c2, vol, mount, root, &FindLister, &cancel) {
+                        eprintln!("tachyon-idx: size pass for {mount} ended: {e}");
+                    }
                 }
             });
         }
