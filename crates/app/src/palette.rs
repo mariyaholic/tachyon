@@ -350,6 +350,18 @@ impl PaletteState {
         Command::Requery
     }
 
+    /// Clears what belongs to the previous showing: text, results, paging flags and the history
+    /// position, so the first Up of a new showing starts at the newest entry. The scope chip is
+    /// set separately by the caller, and the notice by `on_show`.
+    pub fn reset_for_show(&mut self) {
+        self.input.clear();
+        self.results.clear();
+        self.selected = 0;
+        self.more = false;
+        self.total_hint = None;
+        self.history_cursor = None;
+    }
+
     /// Typing leaves history navigation.
     pub fn on_input_edited(&mut self) {
         self.history_cursor = None;
@@ -424,9 +436,8 @@ impl PaletteController {
                 self.state.status = s;
             }
         }
-        self.state.input.clear();
-        self.state.results.clear();
-        self.state.selected = 0;
+        self.state.reset_for_show();
+        self.page = 0;
     }
 
     fn now() -> i64 {
@@ -675,6 +686,22 @@ mod tests {
             "moves selection"
         );
         assert_eq!(s.selected, 0);
+    }
+
+    #[test]
+    fn a_new_showing_starts_history_at_the_newest_entry() {
+        let mut s = PaletteState::default();
+        s.history = vec!["newest".into(), "older".into()];
+        s.handle_key(Key::Up, Mods::NONE);
+        s.handle_key(Key::Up, Mods::NONE);
+        assert_eq!(s.input, "older");
+        s.more = true;
+        s.total_hint = Some(9);
+        s.reset_for_show();
+        assert!(s.input.is_empty() && s.results.is_empty() && !s.more);
+        assert_eq!(s.total_hint, None);
+        assert_eq!(s.handle_key(Key::Up, Mods::NONE), Command::Requery);
+        assert_eq!(s.input, "newest", "cursor was reset");
     }
 
     #[test]
