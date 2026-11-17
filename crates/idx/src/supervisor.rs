@@ -315,10 +315,11 @@ fn supervise(
     backoff: &[Duration],
 ) -> Result<()> {
     let mut drives = platform.discover();
+    let mut mask = platform.drive_mask();
+    reconcile_at_start(conn, &drives, mask)?;
     for entry in plan(&drives, &cfg.roots, cfg.walk_removable) {
         sup.start(entry);
     }
-    let mut mask = platform.drive_mask();
     let mut failures: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending: BTreeMap<String, Pending> = BTreeMap::new();
 
@@ -409,6 +410,42 @@ fn supervise(
                     sup.start(entry);
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Brings stored volumes in line with the drives present at start. The poll loop only sees changes
+/// after its first mask, so drives that came or went while the supervisor was down need this:
+/// an absent drive goes offline, a present drive that is flagged offline comes back, and a
+/// present drive with another serial than the stored one is rebuilt.
+fn reconcile_at_start(
+    conn: &mut rusqlite::Connection,
+    drives: &[VolumeInfo],
+    mask: u32,
+) -> Result<()> {
+    let now = Utc::now().timestamp();
+    for v in list_volumes(conn)? {
+        let Some(letter) = drive_letter(&v.mount) else {
+            continue;
+        };
+        let present = mask & (1 << (letter as u32 - 'A' as u32)) != 0;
+        let offline = tachyon_core::db::get_meta(conn, &format!("volume.{}.offline", v.id))?
+            .as_deref()
+            == Some("1");
+        if !present {
+            if !offline {
+                mark_offline(conn, v.id, now)?;
+            }
+            continue;
+        }
+        let live = drives
+            .iter()
+            .find(|d| drive_letter(&d.mount) == Some(letter))
+            .map(|d| d.serial);
+        let swapped = matches!((v.serial, live), (Some(old), Some(new)) if old != i64::from(new));
+        if offline || swapped {
+            let _: Arrival = mark_online(conn, v.id, live, now)?;
         }
     }
     Ok(())
@@ -733,6 +770,75 @@ mod tests {
             0,
             "workers were stopped and joined"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_reconciles_drives_that_changed_while_the_supervisor_was_down() {
+        let dir = tmp("startrec");
+        let db = dir.join("sugu.sqlite");
+        let drive = |letter: &str, serial| VolumeInfo {
+            mount: format!(r"{letter}:\"),
+            fs_name: "exFAT".into(),
+            serial,
+            drive_type: DriveType::Removable,
+        };
+        // E: present again after an offline period, F: present with another disk, G: gone.
+        let platform = Arc::new(Fake {
+            mask: AtomicU32::new((1 << 4) | (1 << 5)),
+            drives: Mutex::new(vec![drive("E", 7), drive("F", 99)]),
+        });
+        let (e, f, g) = {
+            let conn = open_writer(&db, 2000).unwrap();
+            let mk = |m: &str, serial: i64| {
+                let v =
+                    upsert_volume(&conn, m, Some(serial), "walk", None, Some(1), "idle").unwrap();
+                conn.execute(
+                    "INSERT INTO tachyon_files VALUES (?1, 9, 1, 'a.txt', 1, 'file', 1, 1, 0)",
+                    [v],
+                )
+                .unwrap();
+                v
+            };
+            let (e, f, g) = (mk(r"E:\", 7), mk(r"F:\", 8), mk(r"G:\", 3));
+            mark_offline(&conn, e, 1).unwrap();
+            (e, f, g)
+        };
+        let cfg = Config {
+            walk_removable: true,
+            ..Config::default()
+        };
+        let worker: Arc<WorkerFn> = Arc::new(|_e, stop| {
+            while !stop.wait(Duration::from_millis(5)) {}
+            Ok(())
+        });
+        let stop = StopSignal::new();
+        let (d, c, p, s) = (db.clone(), cfg, platform.clone(), Arc::clone(&stop));
+        let t = std::thread::spawn(move || run(&d, &c, p, worker, &s, Duration::from_millis(10)));
+        let conn = open_writer(&db, 2000).unwrap();
+        let off = |id: i64| get_meta(&conn, &format!("volume.{id}.offline")).unwrap();
+        for _ in 0..300 {
+            if off(e).is_none() && off(g).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(off(e).is_none(), "E: returned, the offline flag is cleared");
+        assert_eq!(off(g).as_deref(), Some("1"), "G: is absent, so offline");
+        assert_eq!(get_volume(&conn, g).unwrap().unwrap().state, "stale");
+        let rows = |id: i64| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM tachyon_files WHERE volume_id = ?1 AND frn = 9",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(rows(e), 1, "same serial keeps its rows");
+        assert_eq!(rows(f), 0, "other serial rebuilds F:");
+        assert_eq!(get_volume(&conn, f).unwrap().unwrap().serial, Some(99));
+        stop.stop();
+        t.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
