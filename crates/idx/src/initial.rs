@@ -11,7 +11,7 @@
 
 use rusqlite::{params, Connection};
 
-use tachyon_core::db::{map_sqlite_err, record_event};
+use tachyon_core::db::{map_sqlite_err, record_event, set_meta};
 use tachyon_core::excludes::Excludes;
 use tachyon_core::exit::Result;
 use tachyon_core::fold;
@@ -75,6 +75,11 @@ pub fn initial_load(
     now: i64,
 ) -> Result<InitialReport> {
     let vol = target.volume_id;
+    clear_leftovers(conn, vol)?;
+    // Every row this load writes has no size yet. Say so before the first row lands, so a size
+    // filter reports `sizes_partial` during the load (a stale `complete` from an earlier
+    // generation of the volume would hide it).
+    set_meta(conn, &crate::stat_pass::sizes_key(vol), "partial")?;
     conn.execute(
         "UPDATE tachyon_volumes SET state = 'indexing' WHERE id = ?1",
         [vol],
@@ -167,6 +172,28 @@ pub fn initial_load(
         ),
     )?;
     Ok(report)
+}
+
+/// A load that started before and never finished (`next_usn` is still 0) leaves rows behind.
+/// The final cleanup deletes only rows this load did not reach with `depth = 0`, so a leftover
+/// row of a file deleted in the meantime would stay. Start from an empty volume instead.
+fn clear_leftovers(conn: &mut Connection, vol: i64) -> Result<()> {
+    let any: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM tachyon_files WHERE volume_id = ?1)",
+            [vol],
+            |r| r.get(0),
+        )
+        .map_err(map_sqlite_err)?;
+    if !any {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(map_sqlite_err)?;
+    tx.execute("DELETE FROM tachyon_fts WHERE volume_id = ?1", [vol])
+        .map_err(map_sqlite_err)?;
+    tx.execute("DELETE FROM tachyon_files WHERE volume_id = ?1", [vol])
+        .map_err(map_sqlite_err)?;
+    tx.commit().map_err(map_sqlite_err)
 }
 
 fn insert_raw(conn: &mut Connection, vol: i64, recs: &[UsnRecord]) -> Result<()> {
@@ -265,6 +292,50 @@ mod tests {
             mount: r"C:\",
             root_frn: 5,
         }
+    }
+
+    #[test]
+    fn a_restarted_load_drops_rows_of_files_deleted_since_the_crash() {
+        let (dir, mut conn, vol) = setup("restart");
+        // Left by a load that died after phase B: a file that no longer exists, with FTS row.
+        conn.execute(
+            "INSERT INTO tachyon_files VALUES (?1, 777, 5, 'ghost.txt', 1, 'file', 9, 1, 0)",
+            [vol],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES ('ghost.txt', 'C:\\ghost.txt', ?1, 777)",
+            [vol],
+        )
+        .unwrap();
+        crate::stat_pass::set_sizes_complete(&conn, vol).unwrap();
+        let mut src = VecSource(vec![vec![rec(120, 5, true, "a")]]);
+        initial_load(
+            &mut conn,
+            &target(vol),
+            &mut src,
+            &Excludes::default(),
+            10,
+            1,
+        )
+        .unwrap();
+        for table in ["tachyon_files", "tachyon_fts"] {
+            let ghost: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE frn = 777"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ghost, 0, "{table} still holds the ghost row");
+        }
+        let sizes = tachyon_core::db::get_meta(&conn, &crate::stat_pass::sizes_key(vol)).unwrap();
+        assert_eq!(
+            sizes.as_deref(),
+            Some("partial"),
+            "a load resets sizes to partial"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
