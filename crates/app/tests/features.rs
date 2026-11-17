@@ -153,3 +153,38 @@ fn wipe_removes_the_ui_ledger_too() {
     assert!(!db.exists() && !ui.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn why_exit_codes_and_hotkey_set_round_trip() {
+    let dir = temp_dir("why-hotkey");
+    let root = dir.join("tree");
+    std::fs::create_dir_all(root.join("node_modules")).unwrap();
+    std::fs::write(root.join("keep.txt"), b"x").unwrap();
+    let home = dir.join("home");
+    assert!(tachyon(&home, &["index", "--walk", root.to_str().unwrap()])
+        .status
+        .success());
+
+    let ok = tachyon(&home, &["why", root.join("keep.txt").to_str().unwrap()]);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+    let bad = tachyon(
+        &home,
+        &["why", "--json", root.join("missing.txt").to_str().unwrap()],
+    );
+    assert_eq!(bad.status.code(), Some(3));
+    let v: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(v["findable"], false);
+
+    let set = tachyon(&home, &["hotkey", "set", "alt+ctrl+k"]);
+    assert!(set.status.success(), "{set:?}");
+    let show = tachyon(&home, &["hotkey", "show"]);
+    assert_eq!(String::from_utf8_lossy(&show.stdout).trim(), "Ctrl+Alt+K");
+    let bad = tachyon(&home, &["hotkey", "set", "K"]);
+    assert_eq!(bad.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

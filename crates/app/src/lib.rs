@@ -1,6 +1,8 @@
 //! Tachyon CLI & UI crate root.
 
 pub mod actions;
+pub mod autostart;
+pub mod hotkey;
 pub mod palette;
 pub mod theme;
 pub mod tray;
@@ -32,6 +34,9 @@ pub struct Cli {
     pub probe: bool,
     #[arg(long)]
     pub status: bool,
+    /// Start the palette hidden (used by the autostart entry)
+    #[arg(long)]
+    pub background: bool,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -103,6 +108,21 @@ pub enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Explain why a path is or is not findable (exit 0 findable, 3 not)
+    Why {
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or change the global hotkey
+    Hotkey {
+        /// `set` or `show`
+        action: String,
+        /// Combo for `set`, for example Ctrl+Alt+Space
+        combo: Option<String>,
+    },
+    /// Start the palette at login: enable, disable or status
+    Autostart { action: String },
     /// Emit machine-readable M0 probe document
     Probe {
         #[arg(long)]
@@ -366,6 +386,54 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                     paths.ui_db.display()
                 );
             }
+            Ok(Exit::Ok)
+        }
+        Command::Why { path, json } => {
+            let conn = open_readonly(&paths.db, cfg.busy_timeout_ms).ok();
+            let mut access = platform_filter();
+            let report = tachyon_core::why::why(conn.as_ref(), &cfg, &path, &mut access)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                print!("{}", report.render());
+            }
+            Ok(if report.findable {
+                Exit::Ok
+            } else {
+                Exit::NotFound
+            })
+        }
+        Command::Hotkey { action, combo } => match (action.to_ascii_lowercase().as_str(), combo) {
+            ("set", Some(combo)) => {
+                let binding = hotkey::parse(&combo)?;
+                tachyon_core::config::write_string_key(&paths.config, "hotkey", &binding.label)?;
+                println!(
+                    "hotkey set to {} in {} (the palette picks it up the next time it opens)",
+                    binding.label,
+                    paths.config.display()
+                );
+                Ok(Exit::Ok)
+            }
+            ("set", None) => Err(Error::Cli("hotkey set needs a combo".to_string())),
+            ("show", _) => {
+                let binding = hotkey::parse(&cfg.hotkey)?;
+                println!("{}", binding.label);
+                Ok(Exit::Ok)
+            }
+            (other, _) => Err(Error::Cli(format!(
+                "unknown hotkey action '{other}' (set or show)"
+            ))),
+        },
+        Command::Autostart { action } => {
+            let act = autostart::AutostartAction::parse(&action).ok_or_else(|| {
+                Error::Cli(format!(
+                    "unknown autostart action '{action}' (enable, disable or status)"
+                ))
+            })?;
+            println!("{}", autostart::run_platform(act)?);
             Ok(Exit::Ok)
         }
         Command::Probe { json } => run_probe(&paths, &cfg, json || true),

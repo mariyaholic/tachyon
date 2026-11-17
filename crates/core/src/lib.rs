@@ -14,3 +14,4 @@ pub mod query;
 pub mod query_lang;
 pub mod rank;
 pub mod ui_db;
+pub mod why;

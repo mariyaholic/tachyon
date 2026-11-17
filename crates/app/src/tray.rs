@@ -2,24 +2,7 @@
 
 use tachyon_core::exit::{Error, Result};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HotkeyBinding {
-    pub id: i32,
-    pub label: String,
-    pub modifiers: u32,
-    pub vk: u32,
-}
-
-impl Default for HotkeyBinding {
-    fn default() -> Self {
-        Self {
-            id: 1,
-            label: "Alt+Space".to_string(),
-            modifiers: 0x0001 | 0x4000, // MOD_ALT | MOD_NOREPEAT
-            vk: 0x20,                   // VK_SPACE
-        }
-    }
-}
+pub use crate::hotkey::HotkeyBinding;
 
 pub trait HotkeyRegistrar {
     fn register(&mut self, binding: &HotkeyBinding) -> Result<()>;
