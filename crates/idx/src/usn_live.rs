@@ -179,6 +179,18 @@ pub fn set_phase(conn: &Connection, volume_id: i64, phase: &str) -> Result<()> {
     set_meta(conn, &format!("volume.{volume_id}.phase"), phase)
 }
 
+/// The journal reached its tail: phase `live`, and state `idle` when the volume still says
+/// `indexing`. A resume with nothing to catch up on applies no batch, and a batch is the only
+/// other writer of `idle`.
+pub fn mark_live(conn: &Connection, volume_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE tachyon_volumes SET state = 'idle' WHERE id = ?1 AND state = 'indexing'",
+        [volume_id],
+    )
+    .map_err(map_sqlite_err)?;
+    set_phase(conn, volume_id, "live")
+}
+
 /// One blocking read from the journal.
 pub trait JournalSource {
     /// Records from `start_usn` plus the cursor to continue from. `None` means the read was
@@ -685,7 +697,7 @@ pub fn run_usn_volume(
             live_at,
             &mut |c| {
                 caught_up.set(true);
-                set_phase(c, vol, "live")
+                mark_live(c, vol)
             },
             &|| stop.is_stopped() || (once && caught_up.get()),
             &now,
@@ -1044,6 +1056,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 60);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_with_nothing_to_catch_up_ends_idle_and_live() {
+        let dir = std::env::temp_dir().join(format!("tachyon-pump4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut conn = open_writer(&dir.join("sugu.sqlite"), 2000).unwrap();
+        // The worker upserts `indexing` on every start, even when the cursor is current.
+        let vol =
+            upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "indexing").unwrap();
+        set_phase(&conn, vol, "catchup").unwrap();
+        let mut src = Script(Vec::new());
+        let target = LiveVolume {
+            volume_id: vol,
+            mount: r"C:\",
+            root_frn: 5,
+        };
+        pump_journal(
+            &mut conn,
+            &target,
+            900,
+            &mut src,
+            &BatchOptions::default(),
+            &SizeFake,
+            &mut |_, _| Ok(0),
+            900,
+            &mut |c| mark_live(c, vol),
+            &|| false,
+            &|| 1,
+        )
+        .unwrap();
+        assert_eq!(get_volume(&conn, vol).unwrap().unwrap().state, "idle");
+        assert_eq!(
+            tachyon_core::db::get_meta(&conn, &format!("volume.{vol}.phase"))
+                .unwrap()
+                .as_deref(),
+            Some("live")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
