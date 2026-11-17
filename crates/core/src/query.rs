@@ -558,10 +558,13 @@ fn fetch_candidates(
              WHERE tachyon_fts MATCH ?{extra} LIMIT ?"
         );
         let got = run_rows(conn, &sql, args, None, budget, volumes)?;
-        if !got.rows.is_empty() {
+        if !got.rows.is_empty() || term.is_ascii() {
             return Ok(got);
         }
-        // Punctuation the trigram tokenizer drops can leave a match empty: scan instead.
+        // The trigram tokenizer keeps every character, so an empty match for an ASCII term is a
+        // true miss and a typo must not cost a table scan. Case and normalization folding differ
+        // between the tokenizer and `tachyon_fold` only outside ASCII, so only there can a row
+        // match one and not the other: scan instead.
         let mut args = vec![Value::Text(term.to_string())];
         args.extend(w.args.iter().cloned());
         args.push(Value::Integer(cap));
@@ -1203,18 +1206,25 @@ mod tests {
     }
 
     #[test]
-    fn fts_fallback_scans_when_match_is_empty() {
+    fn empty_fts_match_scans_only_for_non_ascii_terms() {
         let (dir, conn) = db("fallback");
         let vol = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
-        // Row present in tachyon_files but missing from FTS: only the scan can find it.
-        conn.execute(
-            "INSERT INTO tachyon_files VALUES (?1,30,5,'lonely_file.txt',1,'file',1,1,0)",
-            [vol],
-        )
-        .unwrap();
+        // Rows present in tachyon_files but missing from FTS: only a scan can find them.
+        for (frn, name) in [(30, "lonely_file.txt"), (31, "Ångström notes.txt")] {
+            conn.execute(
+                "INSERT INTO tachyon_files VALUES (?1,?2,5,?3,1,'file',1,1,0)",
+                params![vol, frn, name],
+            )
+            .unwrap();
+        }
         let c = ro(&dir);
+        // ASCII term: the empty FTS match is final, no scan runs.
         let r = query_index(&c, "lonely_file", &QueryFilter::default()).unwrap();
-        assert_eq!(names(&r), vec!["lonely_file.txt"]);
+        assert!(r.results.is_empty(), "an ASCII miss must not scan");
+        assert_eq!(r.total_hint, Some(0));
+        // Non-ASCII term: tokenizer and tachyon_fold can disagree, so the scan runs.
+        let r = query_index(&c, "ångström", &QueryFilter::default()).unwrap();
+        assert_eq!(names(&r), vec!["Ångström notes.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
