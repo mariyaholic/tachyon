@@ -127,8 +127,9 @@ impl eframe::App for PaletteApp {
             match msg {
                 UiMsg::Show { scope } => self.show(ctx, scope),
                 UiMsg::HotkeyConflict(text) => {
-                    self.ctl.state.notice = Some(text);
+                    // `show` runs `on_show`, which clears the notice: set it afterwards.
                     self.show(ctx, None);
+                    self.ctl.state.notice = Some(text);
                 }
             }
         }
