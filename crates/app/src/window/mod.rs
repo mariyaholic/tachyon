@@ -176,6 +176,8 @@ impl eframe::App for PaletteApp {
 
 impl PaletteApp {
     fn show(&mut self, ctx: &egui::Context, scope: Option<String>) {
+        // The service may have started or stopped since the palette launched.
+        self.ctl.service = tachyon_idx::service::query_service_state();
         self.ctl.on_show();
         self.ctl.set_scope(scope);
         // Settings may have changed the hotkey: tell the hotkey thread to rebind.
