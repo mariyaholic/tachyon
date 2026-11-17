@@ -856,10 +856,13 @@ mod tests {
             serial: Some(5),
         };
         let stop = StopSignal::new();
+        // Create the database before the worker starts. Two first opens racing on a new file
+        // (journal mode switch, migration) can fail with Busy; the service never does that,
+        // because the supervisor opens the database before it starts any worker.
+        let conn = open_writer(&db, 2000).unwrap();
         let (d, c, e, s) = (db.clone(), cfg.clone(), entry.clone(), Arc::clone(&stop));
         let t =
             std::thread::spawn(move || run_walk_volume(&d, &c, &e, &s, Duration::from_secs(3600)));
-        let conn = open_writer(&db, 2000).unwrap();
         let mut phase = None;
         for _ in 0..200 {
             if let Some(v) = list_volumes(&conn).unwrap().first() {
