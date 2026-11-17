@@ -266,6 +266,10 @@ mod host {
     use crate::supervisor::{default_worker, run, RealPlatform, StopSignal, DRIVE_POLL};
 
     const NO_ERROR: u32 = 0;
+    /// `dwWin32ExitCode` that says the failure code is in `dwServiceSpecificExitCode`.
+    const ERROR_SERVICE_SPECIFIC_ERROR: u32 = 1066;
+    /// Service-specific exit code when the supervisor ended with an error or panicked.
+    const EXIT_SUPERVISOR_FAILED: u32 = 1;
     const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
     const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
 
@@ -282,13 +286,17 @@ mod host {
     }
 
     fn report(state: u32, accepted: u32, wait_hint: u32) {
+        report_exit(state, accepted, wait_hint, NO_ERROR, 0);
+    }
+
+    fn report_exit(state: u32, accepted: u32, wait_hint: u32, win32_exit: u32, specific: u32) {
         STATE.store(state, Ordering::SeqCst);
         let status = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: state,
             dwControlsAccepted: accepted,
-            dwWin32ExitCode: NO_ERROR,
-            dwServiceSpecificExitCode: 0,
+            dwWin32ExitCode: win32_exit,
+            dwServiceSpecificExitCode: specific,
             dwCheckPoint: 0,
             dwWaitHint: wait_hint,
         };
@@ -330,6 +338,10 @@ mod host {
     }
 
     unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+        // The stop signal exists before the handler is registered, so a STOP control that
+        // arrives right after registration finds it.
+        let stop = StopSignal::new();
+        let _ = STOP.set(Arc::clone(&stop));
         let name = wide_name();
         // SAFETY: `name` is NUL-terminated; the handler is a valid extern fn.
         let handle =
@@ -340,8 +352,6 @@ mod host {
         STATUS_HANDLE.store(handle as usize, Ordering::SeqCst);
         report(SERVICE_START_PENDING, 0, 10_000);
 
-        let stop = StopSignal::new();
-        let _ = STOP.set(Arc::clone(&stop));
         let Some((db, cfg)) = CONTEXT.get() else {
             report(SERVICE_STOPPED, 0, 0);
             return;
@@ -349,17 +359,31 @@ mod host {
         let (db, cfg, stop2) = (db.clone(), cfg.clone(), Arc::clone(&stop));
         let worker = std::thread::spawn(move || {
             let w = default_worker(&db, &cfg);
-            if let Err(e) = run(&db, &cfg, Arc::new(RealPlatform), w, &stop2, DRIVE_POLL) {
+            let res = run(&db, &cfg, Arc::new(RealPlatform), w, &stop2, DRIVE_POLL);
+            if let Err(e) = &res {
                 eprintln!("tachyon-idx: supervisor ended: {e}");
             }
+            res.is_ok()
         });
         report(
             SERVICE_RUNNING,
             SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
             0,
         );
-        let _ = worker.join();
-        report(SERVICE_STOPPED, 0, 0);
+        // A supervisor that ends by itself (database error) or panics is a failure: report a
+        // service-specific exit code so the SCM's recovery actions apply and `sc query` shows it.
+        let ok = worker.join().unwrap_or(false);
+        if ok {
+            report(SERVICE_STOPPED, 0, 0);
+        } else {
+            report_exit(
+                SERVICE_STOPPED,
+                0,
+                0,
+                ERROR_SERVICE_SPECIFIC_ERROR,
+                EXIT_SUPERVISOR_FAILED,
+            );
+        }
     }
 
     /// Blocks until the service stops. Fails with `Unsupported` when started from a console.
