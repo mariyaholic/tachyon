@@ -111,7 +111,8 @@ pub enum Resume {
     Fresh,
     /// Read from the stored cursor.
     Continue,
-    /// The stored cursor fell below `lowest_valid_usn`: records were lost. Rebuild.
+    /// The stored cursor is below `lowest_valid_usn` (records were lost) or above `next_usn`
+    /// (it names a position the journal has not reached). Rebuild.
     Wrapped,
     /// The journal was deleted and recreated. Rebuild.
     IdChanged,
@@ -125,7 +126,9 @@ pub fn decide_resume(
     match stored_journal_id {
         Some(id) if id != live.journal_id => Resume::IdChanged,
         _ if stored_next == 0 => Resume::Fresh,
-        _ if stored_next < live.lowest_valid_usn => Resume::Wrapped,
+        // Below the oldest record kept, or beyond the tail: either way the cursor names records
+        // that are gone or never existed, and a read from it fails.
+        _ if stored_next < live.lowest_valid_usn || stored_next > live.next_usn => Resume::Wrapped,
         _ => Resume::Continue,
     }
 }
@@ -157,8 +160,8 @@ pub fn rebuild_after_wrap(
         Some(volume_id),
         "journal_wrap",
         &format!(
-            "stored cursor fell below lowest valid usn {}",
-            live.lowest_valid_usn
+            "stored cursor is outside the journal range (lowest valid usn {}, next usn {})",
+            live.lowest_valid_usn, live.next_usn
         ),
     )
 }
@@ -815,6 +818,16 @@ mod tests {
         assert_eq!(decide_resume(Some(1), 0, &info(1, 0)), Resume::Fresh);
         assert_eq!(decide_resume(Some(1), 900, &info(1, 100)), Resume::Continue);
         assert_eq!(decide_resume(Some(1), 50, &info(1, 100)), Resume::Wrapped);
+        assert_eq!(
+            decide_resume(Some(1), 5001, &info(1, 100)),
+            Resume::Wrapped,
+            "cursor ahead of the journal tail"
+        );
+        assert_eq!(
+            decide_resume(Some(1), 5000, &info(1, 100)),
+            Resume::Continue,
+            "cursor at the tail is current"
+        );
         assert_eq!(
             decide_resume(Some(2), 900, &info(1, 100)),
             Resume::IdChanged
