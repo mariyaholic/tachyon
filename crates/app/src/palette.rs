@@ -21,8 +21,7 @@ impl PaletteState {
             text,
             &QueryFilter {
                 limit,
-                kind: None,
-                root: None,
+                ..Default::default()
             },
         )?;
         self.stale = resp.stale;

@@ -64,3 +64,77 @@ fn nfd_file_name_is_found_by_nfc_query_and_stored_nfc_in_fts() {
     assert_eq!(stored, "Café_menu.txt");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn tachyon(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_tachyon"))
+        .args(args)
+        .env("UIKA_HOME", home)
+        .output()
+        .expect("run tachyon")
+}
+
+#[test]
+fn cli_null_output_has_only_paths_terminated_by_nul() {
+    let dir = temp_dir("cli-null");
+    let root = dir.join("tree");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("alpha needle.txt"), b"x").unwrap();
+    std::fs::write(root.join("beta_needle.txt"), b"x").unwrap();
+    let home = dir.join("home");
+    let out = tachyon(&home, &["index", "--walk", root.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+
+    let out = tachyon(&home, &["query", "needle", "-0"]);
+    assert!(out.status.success(), "{out:?}");
+    let parts: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+    assert_eq!(parts.len(), 3, "two paths plus an empty tail: {parts:?}");
+    assert!(parts[2].is_empty());
+    let first = String::from_utf8_lossy(parts[0]);
+    assert!(first.contains("needle") && !first.contains('['));
+
+    let out = tachyon(&home, &["query", "needle", "--json", "--limit", "1"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v["more"], true);
+    assert!(v["filtered_by_access"].is_number());
+
+    let out = tachyon(&home, &["query", "needle", "--offset", "1", "-l"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.lines().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn programs_load_from_the_index_under_roots() {
+    use tachyon_core::programs::{load_programs, ProgramRoot};
+    let dir = temp_dir("programs");
+    let root = dir.join("tree");
+    std::fs::create_dir_all(root.join("Start/Office")).unwrap();
+    std::fs::create_dir_all(root.join("bin/sub")).unwrap();
+    std::fs::write(root.join("Start/Office/Word.lnk"), b"x").unwrap();
+    std::fs::write(root.join("Start/readme.txt"), b"x").unwrap();
+    std::fs::write(root.join("bin/tool.exe"), b"x").unwrap();
+    std::fs::write(root.join("bin/sub/deep.exe"), b"x").unwrap();
+    let mut conn = open_writer(&dir.join("sugu.sqlite"), 2000).unwrap();
+    walk_directory(&mut conn, &root, &WalkOptions::default(), 1).unwrap();
+    let ro = open_readonly(&dir.join("sugu.sqlite"), 2000).unwrap();
+    let key = |p: &std::path::Path| tachyon_core::fold::key(&p.to_string_lossy());
+    let roots = vec![
+        ProgramRoot {
+            key: key(&root.join("Start")),
+            recursive: true,
+        },
+        ProgramRoot {
+            key: key(&root.join("bin")),
+            recursive: false,
+        },
+    ];
+    let mut names: Vec<String> = load_programs(&ro, &roots)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["Word.lnk", "tool.exe"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -23,6 +23,11 @@ pub fn key(s: &str) -> String {
     nfc(s).to_lowercase()
 }
 
+/// Ledger and cache key for a file path: the folded path text.
+pub fn path_key(path: &str) -> String {
+    key(path)
+}
+
 /// Registers the `tachyon_fold(text)` SQL function on `conn`. It does not touch the schema.
 pub fn register(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function(

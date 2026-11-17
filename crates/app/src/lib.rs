@@ -10,12 +10,13 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
 use actions::{execute_verb, Verb};
+use tachyon_core::access::platform_filter;
 use tachyon_core::config::Config;
 use tachyon_core::db::{list_volumes, open_readonly, open_writer};
 use tachyon_core::exit::{Error, Exit, Result};
 use tachyon_core::paths::{PathEnvironment, Paths};
 use tachyon_core::probe::{build_probe_doc, status_probe_exit};
-use tachyon_core::query::{query_index, QueryFilter};
+use tachyon_core::query::{query_with, QueryContext, QueryFilter, QueryResponse, SortKey};
 use tachyon_idx::service::ServiceAction;
 use tachyon_idx::usn::{probe_volume_usn, validate_usn_filesystem};
 use tachyon_idx::walk::{walk_directory, WalkOptions};
@@ -46,8 +47,26 @@ pub enum Command {
         kind: Option<String>,
         #[arg(long)]
         root: Option<String>,
+        /// Skip this many ranked results (paging)
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Order: rank (default), size, date or name
+        #[arg(long, default_value = "rank")]
+        sort: String,
+        /// Include hidden and system entries
+        #[arg(long)]
+        show_hidden: bool,
+        /// Include entries of offline volumes
+        #[arg(long)]
+        include_offline: bool,
+        /// Add size and modified-date columns to text output
+        #[arg(short = 'l', long)]
+        long: bool,
         #[arg(long)]
         json: bool,
+        /// Print only paths, each terminated by NUL (for xargs -0)
+        #[arg(short = '0', long = "null", conflicts_with_all = ["json", "long"])]
+        null: bool,
     },
     /// Open a result by path or "(volume_id:frn)" id
     Open { target: String },
@@ -166,24 +185,66 @@ fn dispatch(cli: Cli) -> Result<Exit> {
             limit,
             kind,
             root,
+            offset,
+            sort,
+            show_hidden,
+            include_offline,
+            long,
             json,
+            null,
         } => {
-            if text.trim().is_empty() {
+            let sort = parse_sort(&sort)?;
+            let empty = text.trim().is_empty();
+            if empty {
                 if json {
-                    println!("{{\"stale\":false,\"results\":[]}}");
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&empty_response(offset)).unwrap_or_default()
+                    );
                 }
                 return Ok(Exit::Ok);
             }
             let conn = open_readonly(&paths.db, cfg.busy_timeout_ms)?;
-            let resp = query_index(&conn, &text, &QueryFilter { limit, kind, root })?;
+            let mut access = platform_filter();
+            let mut ctx = QueryContext {
+                access: Some(&mut access),
+                ..Default::default()
+            };
+            let resp = query_with(
+                &conn,
+                &text,
+                &QueryFilter {
+                    limit: if limit == 0 { cfg.max_results } else { limit },
+                    offset,
+                    kind,
+                    root,
+                    show_hidden: show_hidden || cfg.show_hidden,
+                    include_offline,
+                    sort,
+                },
+                &mut ctx,
+            )?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&resp).unwrap_or_default()
                 );
+            } else if null {
+                use std::io::Write;
+                let mut out = std::io::stdout().lock();
+                for row in &resp.results {
+                    let _ = out.write_all(row.path.as_bytes());
+                    let _ = out.write_all(&[0]);
+                }
             } else {
                 for row in &resp.results {
-                    println!("[{}] {}", row.kind, row.path);
+                    println!("{}", format_text_row(row, long));
+                }
+                if resp.more {
+                    eprintln!(
+                        "tachyon: more matches exist (use --offset {})",
+                        resp.offset + resp.results.len()
+                    );
                 }
             }
             Ok(Exit::Ok)
@@ -290,6 +351,60 @@ fn dispatch(cli: Cli) -> Result<Exit> {
     }
 }
 
+fn parse_sort(raw: &str) -> Result<SortKey> {
+    match raw.to_ascii_lowercase().as_str() {
+        "rank" => Ok(SortKey::Rank),
+        "size" => Ok(SortKey::Size),
+        "date" => Ok(SortKey::Date),
+        "name" => Ok(SortKey::Name),
+        other => Err(Error::Cli(format!(
+            "unknown --sort '{other}' (rank, size, date or name)"
+        ))),
+    }
+}
+
+fn empty_response(offset: usize) -> QueryResponse {
+    QueryResponse {
+        stale: false,
+        results: Vec::new(),
+        offset,
+        more: false,
+        total_hint: Some(0),
+        sizes_partial: false,
+        filtered_by_access: 0,
+    }
+}
+
+/// `[kind] path`, or with `long` a size and a UTC date column in front.
+pub fn format_text_row(row: &tachyon_core::query::QueryResultRow, long: bool) -> String {
+    if !long {
+        return format!("[{}] {}", row.kind, row.path);
+    }
+    let size = row.size.map_or_else(|| "-".to_string(), human_size);
+    let date = row
+        .mtime
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map_or_else(
+            || "-".to_string(),
+            |d| d.format("%Y-%m-%d %H:%M").to_string(),
+        );
+    format!("{size:>9} {date:>16} [{}] {}", row.kind, row.path)
+}
+
+pub fn human_size(bytes: i64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.1} {}", UNITS[unit])
+}
+
 fn resolve_target_path(db: &Path, busy_ms: u64, target: &str) -> Result<PathBuf> {
     if let Some((vol_str, frn_str)) = target.split_once(':') {
         if let (Ok(vol), Ok(frn)) = (vol_str.parse::<i64>(), frn_str.parse::<i64>()) {
@@ -359,4 +474,22 @@ fn run_probe(paths: &Paths, cfg: &Config, json: bool) -> Result<Exit> {
         );
     }
     Ok(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_size(10), "10 B");
+        assert_eq!(human_size(1536), "1.5 KB");
+        assert_eq!(human_size(5 << 30), "5.0 GB");
+    }
+
+    #[test]
+    fn sort_names_parse() {
+        assert_eq!(parse_sort("SIZE").unwrap(), SortKey::Size);
+        assert!(parse_sort("x").is_err());
+    }
 }
