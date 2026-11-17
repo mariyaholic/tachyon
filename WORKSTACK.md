@@ -3,12 +3,12 @@
 ## Threads
 
 ### backlog-f01-f29 (open)
-- From→To: claude.tower → claude.impl
-- Done: backlog written (`docs/feature-backlog.md`, F01–F29, R01–R09); baseline architecture written (`docs/architecture-baseline.md`, decisions D1–D5)
-- Next: implement F01–F29 per the baseline; then claude.tower reviews; then a state-machine record and debug pass
-- Files: docs/feature-backlog.md, docs/architecture-baseline.md, crates/*
-- Verify: fmt --check; clippy -D warnings on host and x86_64-pc-windows-gnu; cargo test --workspace
-- Blockers: D1 (palette-owned tachyon-ui.sqlite) and D4 (dark-only until canon light tokens) await owner confirmation; Windows-only behaviour is compile-checked only
+- From→To: claude.impl → claude.tower
+- Done: F01-F29 implemented per `docs/architecture-baseline.md`; R01-R09 untouched; no migration, no light colours; deviations are listed in the baseline's "## Deviations"; settings and search syntax in `docs/settings.md`
+- Next: review; then a state-machine record and debug pass; a Windows run of the compile-checked parts; owner decisions on D1 and D4
+- Files: crates/core (fold, attrs, excludes, config, query_lang, query, rank, access, programs, ui_db, why), crates/idx (volumes, usn_live, initial, stat_pass, supervisor, migrate, service host, walk_subtree), crates/app (actions, shell, scope, text, palette, placement, focus, hotkey, autostart, window/), docs/settings.md, docs/spec-m0.md §7 H2
+- Verify: fmt --check; clippy -D warnings on host and x86_64-pc-windows-gnu; cargo test --workspace (all pass on Linux). Compile-checked only (need a Windows run): live USN reader and `DeviceIoControl` calls, volume discovery, `CancelSynchronousIo` shutdown, service host (`service-run`), SCM state query, `FindFirstFileExW` size pass, root FRN lookup, clipboard copy path/file, `ShellExecuteW` runas, Open with handlers (`SHAssocEnumHandlers`), Explorer scope (`IShellWindows`), drag-out (`SHDoDragDrop`), HKCU Run autostart, `WindowsProbe` access filter, eframe window (hidden start, hotkey thread, second-launch event, placement, focus, AccessKit labels), system theme read
+- Blockers: D1 (palette-owned tachyon-ui.sqlite) and D4 (dark-only until canon light tokens) still await owner confirmation; the two `mklink` tests run only on Windows
 
 ## Verification
 - (runbook pending)

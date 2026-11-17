@@ -353,3 +353,47 @@ cargo test --workspace
 
 Windows-only behaviour (live journal, focus, drag, clipboard, COM) cannot run here. Those parts are
 compile-checked only and listed in `WORKSTACK.md` as needing a Windows run.
+
+## Deviations
+
+Recorded by claude.impl on 2026-11-17. Each item is the closest sound option where the baseline was
+silent, ambiguous or could not be followed as written.
+
+- **Default excludes on walk roots.** Entries starting with `\` match a run of whole path components
+  anywhere below the walk root or volume root, not the absolute path. Absolute matching would exclude
+  every test tree under `%TEMP%` (`\AppData\Local\Temp`).
+- **Initial load, phase B.** It walks the tree with a stack instead of a queue, so peak memory stays
+  proportional to tree depth. Phase A writes `depth = 0` as an "unvisited" marker, and a final delete
+  removes rows phase B never reached (excluded subtrees and orphans), which keeps excluded entries
+  absent from both tables.
+- **`apply_usn_batch`.** The 7-argument signature stays and now returns a `BatchOutcome`;
+  `apply_usn_batch_with` adds exclusions. A record whose parent is not indexed is dropped (its
+  parent is excluded or was never indexed). A directory arriving by rename with no existing row
+  queues the subtree walk; a freshly created directory does not.
+- **Filter driver.** Queries with no name word list `kind = 'file'` rows through the partial `mtime`
+  index; directories appear only with `kind:dir`.
+- **Short and filter drivers resolve paths** with `resolve_frn_path` because `tachyon_fts.path` is
+  unindexed and cannot be joined from `tachyon_files` without a scan. The scan budget is 150
+  progress-handler calls of 10,000 VM steps.
+- **Extras (programs, ledger entries)** take part only in name-only queries (no `ext:`, `size:`,
+  `dm:`, `kind:` or path operators), because they carry no size or date.
+- **Pins and `tachyon-ui.sqlite`.** Pinned and recently launched paths are offered to the query as
+  extra candidates. Rows are pruned when shown and the file is gone.
+- **Walk volumes** are rescanned (full rebuild of that volume) every 6 hours by the supervisor. The
+  baseline gave walk mode no refresh rule.
+- **Hotkey conflict notice.** No tray icon exists in this codebase. The notice appears in the palette
+  and on stderr. Windows does not report which application holds a hotkey, so the notice says
+  "another application". `tachyon hotkey set <combo>` rewrites `tachyon.toml`, and the palette
+  rebinds the next time it opens.
+- **Service registration.** `service install` now registers `tachyon-idx.exe service-run`
+  (the old code registered the CLI executable) and passes `binPath=` as a separate `sc` argument.
+- **`tachyon reveal`.** A non-zero exit from `explorer.exe /select` is no longer an error, because
+  Explorer returns 1 on success.
+- **Trigram tokenizer.** SQLite's `trigram` tokenizer already folds combining marks, so NFD names were
+  searchable before F11. The NFC rewrite and `fts_name_form` still apply, and make the stored form
+  consistent with `tachyon_fold`.
+- **Sorting (F07)** is a CLI and query-layer feature (`--sort rank|size|date|name`). The palette shows
+  size and date columns but has no sort key binding.
+- **`tachyon-idx run`** in a console has no Ctrl+C handler; the process ends and each batch is an
+  atomic transaction. The service path shuts down through the supervisor.
+- **egui/eframe** 0.31 compiled for `x86_64-pc-windows-gnu`, so no newer version was needed.

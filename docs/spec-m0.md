@@ -300,6 +300,10 @@ Everything's install).
 **H2 — 2027-07-31.** Opt-in content index (`tachyon_content`, per-folder opt-in, extension allowlist,
 16 KB per file, 2 GB cap, no PDFs, no OCR); space-bar preview through Nozoku's library; search-as-you-
 type across content and names with a visible "content" badge.
+*Cloud placeholders (F28):* the content index and the preview skip every file for which
+`attrs::is_cloud_placeholder(attrs)` is true (`FILE_ATTRIBUTE_OFFLINE`, `RECALL_ON_OPEN` or
+`RECALL_ON_DATA_ACCESS`), so indexing never triggers a OneDrive or Dropbox download. Their names stay
+searchable; the palette marks them with a cloud label.
 *Kill:* if content indexing puts idle CPU above 1% or DB growth above 2 GB on the reference corpus,
 content stays an explicit `tachyon index --content` run with no background mode — the resident
 promise outranks the feature.
