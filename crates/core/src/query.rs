@@ -130,7 +130,7 @@ pub fn query_with(
 ) -> Result<QueryResponse> {
     let stale: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM tachyon_volumes WHERE state = 'stale')",
+            "SELECT EXISTS(SELECT 1 FROM tachyon_volumes WHERE state IN ('stale', 'error'))",
             [],
             |r| r.get(0),
         )
@@ -1166,6 +1166,25 @@ mod tests {
         let c = ro(&dir);
         let r = query_index(&c, "lonely_file", &QueryFilter::default()).unwrap();
         assert_eq!(names(&r), vec!["lonely_file.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_volume_in_error_marks_the_response_stale() {
+        let (dir, conn) = fixture("errorstate");
+        let c = ro(&dir);
+        assert!(
+            !query_index(&c, "report", &QueryFilter::default())
+                .unwrap()
+                .stale
+        );
+        conn.execute("UPDATE tachyon_volumes SET state = 'error'", [])
+            .unwrap();
+        assert!(
+            query_index(&c, "report", &QueryFilter::default())
+                .unwrap()
+                .stale
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

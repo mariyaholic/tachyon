@@ -11,12 +11,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 
 use tachyon_core::config::Config;
-use tachyon_core::db::{list_volumes, open_writer, upsert_volume};
+use tachyon_core::db::{list_volumes, open_writer, record_event, upsert_volume};
 use tachyon_core::excludes::Excludes;
 use tachyon_core::exit::{Error, Result};
 use tachyon_core::fold;
@@ -30,6 +30,15 @@ use crate::walk::{walk_directory, WalkOptions};
 
 /// Drive poll interval.
 pub const DRIVE_POLL: Duration = Duration::from_secs(10);
+/// Pauses before restarting a worker that ended, indexed by the number of failures in a row. The
+/// last entry repeats.
+pub const RESTART_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(300),
+];
+/// A worker that ran this long before ending starts the failure count again.
+pub const HEALTHY_RUN: Duration = Duration::from_secs(10 * 60);
 /// Walk-mode volumes are rescanned this often (they have no journal).
 pub const WALK_RESCAN: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -108,6 +117,14 @@ struct Task {
     entry: PlanEntry,
     stop: Arc<StopSignal>,
     handle: JoinHandle<Result<()>>,
+    started: Instant,
+}
+
+/// A worker that ended without being stopped.
+pub struct Reaped {
+    pub entry: PlanEntry,
+    pub result: Result<()>,
+    pub ran_for: Duration,
 }
 
 pub struct Supervisor {
@@ -159,6 +176,7 @@ impl Supervisor {
                 entry,
                 stop,
                 handle,
+                started: Instant::now(),
             },
         );
     }
@@ -181,6 +199,14 @@ impl Supervisor {
 
     /// Finished workers with their results, removed from the table.
     pub fn reap(&mut self) -> Vec<(String, Result<()>)> {
+        self.reap_detailed()
+            .into_iter()
+            .map(|r| (r.entry.mount, r.result))
+            .collect()
+    }
+
+    /// Like [`Supervisor::reap`], with the plan entry and how long each worker ran.
+    pub fn reap_detailed(&mut self) -> Vec<Reaped> {
         let done: Vec<String> = self
             .tasks
             .iter()
@@ -190,11 +216,15 @@ impl Supervisor {
         let mut out = Vec::new();
         for k in done {
             if let Some(t) = self.tasks.remove(&k) {
-                let res = t
+                let result = t
                     .handle
                     .join()
                     .unwrap_or_else(|_| Err(Error::Busy("volume worker panicked".to_string())));
-                out.push((t.entry.mount, res));
+                out.push(Reaped {
+                    entry: t.entry,
+                    result,
+                    ran_for: t.started.elapsed(),
+                });
             }
         }
         out
@@ -229,7 +259,14 @@ fn drive_letter(mount: &str) -> Option<char> {
     }
 }
 
-/// Runs until `stop`. Starts a worker per planned job, then reacts to drive changes.
+/// A worker waiting to be started again.
+struct Pending {
+    entry: PlanEntry,
+    due: Instant,
+}
+
+/// Runs until `stop`. Starts a worker per planned job, restarts workers that end, then reacts to
+/// drive changes.
 pub fn run(
     db_path: &Path,
     cfg: &Config,
@@ -238,21 +275,103 @@ pub fn run(
     stop: &StopSignal,
     poll: Duration,
 ) -> Result<()> {
+    run_with_backoff(db_path, cfg, platform, worker, stop, poll, &RESTART_BACKOFF)
+}
+
+/// [`run`] with the restart pauses given by the caller (tests use short ones).
+pub fn run_with_backoff(
+    db_path: &Path,
+    cfg: &Config,
+    platform: Arc<dyn Platform>,
+    worker: Arc<WorkerFn>,
+    stop: &StopSignal,
+    poll: Duration,
+    backoff: &[Duration],
+) -> Result<()> {
     let mut conn = open_writer(db_path, cfg.busy_timeout_ms)?;
     crate::migrate::ensure_fts_nfc(&mut conn)?;
     let mut sup = Supervisor::new(worker);
+    // Whatever ends the loop, workers are stopped and joined before `run` returns.
+    let outcome = supervise(
+        &mut conn,
+        &mut sup,
+        cfg,
+        platform.as_ref(),
+        stop,
+        poll,
+        backoff,
+    );
+    sup.shutdown(platform.as_ref());
+    outcome
+}
+
+fn supervise(
+    conn: &mut rusqlite::Connection,
+    sup: &mut Supervisor,
+    cfg: &Config,
+    platform: &dyn Platform,
+    stop: &StopSignal,
+    poll: Duration,
+    backoff: &[Duration],
+) -> Result<()> {
     let mut drives = platform.discover();
     for entry in plan(&drives, &cfg.roots, cfg.walk_removable) {
         sup.start(entry);
     }
     let mut mask = platform.drive_mask();
+    let mut failures: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pending: BTreeMap<String, Pending> = BTreeMap::new();
 
     while !stop.wait(poll) {
-        for (mount, res) in sup.reap() {
-            if let Err(e) = res {
-                eprintln!("tachyon-idx: worker for {mount} ended: {e}");
+        for r in sup.reap_detailed() {
+            if stop.is_stopped() {
+                break;
+            }
+            let key = task_key(&r.entry.mount);
+            let n = failures.entry(key.clone()).or_insert(0);
+            if r.ran_for >= HEALTHY_RUN {
+                *n = 0;
+            }
+            let pause = backoff
+                .get(*n)
+                .or(backoff.last())
+                .copied()
+                .unwrap_or_default();
+            *n += 1;
+            let reason = match &r.result {
+                Err(e) => e.to_string(),
+                Ok(()) => "worker ended without a stop request".to_string(),
+            };
+            eprintln!(
+                "tachyon-idx: worker for {} ended: {reason}; restart in {}s",
+                r.entry.mount,
+                pause.as_secs()
+            );
+            record_worker_error(conn, &r.entry.mount, &reason)?;
+            pending.insert(
+                key,
+                Pending {
+                    entry: r.entry,
+                    due: Instant::now() + pause,
+                },
+            );
+        }
+        let due: Vec<String> = pending
+            .iter()
+            .filter(|(_, p)| p.due <= Instant::now())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in due {
+            if let Some(p) = pending.remove(&key) {
+                // A drive that went away is handled by the removal path below, not restarted.
+                let present = drive_letter(&p.entry.mount)
+                    .is_none_or(|l| mask & (1 << (l as u32 - 'A' as u32)) != 0);
+                if present {
+                    sup.start(p.entry);
+                }
             }
         }
+
         let now_mask = platform.drive_mask();
         if now_mask == mask {
             continue;
@@ -261,10 +380,13 @@ pub fn run(
         mask = now_mask;
         let now = Utc::now().timestamp();
         for letter in removed {
-            sup.stop_drive(letter, platform.as_ref());
-            for v in list_volumes(&conn)? {
+            let prefix = format!("{}:", letter.to_ascii_lowercase());
+            pending.retain(|k, _| !k.starts_with(&prefix));
+            failures.retain(|k, _| !k.starts_with(&prefix));
+            sup.stop_drive(letter, platform);
+            for v in list_volumes(conn)? {
                 if drive_letter(&v.mount) == Some(letter) {
-                    mark_offline(&conn, v.id, now)?;
+                    mark_offline(conn, v.id, now)?;
                 }
             }
         }
@@ -275,21 +397,39 @@ pub fn run(
                     .iter()
                     .find(|d| drive_letter(&d.mount) == Some(*letter))
                     .map(|d| d.serial);
-                for v in list_volumes(&conn)? {
+                for v in list_volumes(conn)? {
                     if drive_letter(&v.mount) == Some(*letter) {
-                        let _: Arrival = mark_online(&mut conn, v.id, serial, now)?;
+                        let _: Arrival = mark_online(conn, v.id, serial, now)?;
                     }
                 }
             }
             for entry in plan(&drives, &cfg.roots, cfg.walk_removable) {
                 if drive_letter(&entry.mount).is_some_and(|l| arrived.contains(&l)) {
+                    pending.remove(&task_key(&entry.mount));
                     sup.start(entry);
                 }
             }
         }
     }
-    sup.shutdown(platform.as_ref());
     Ok(())
+}
+
+/// Sets the volume of `mount` to `error` and records an `error` event. A mount with no volume row
+/// yet (the worker failed before creating it) gets the event alone.
+fn record_worker_error(conn: &rusqlite::Connection, mount: &str, reason: &str) -> Result<()> {
+    let key = task_key(mount);
+    let vol = list_volumes(conn)?
+        .into_iter()
+        .find(|v| task_key(&v.mount) == key)
+        .map(|v| v.id);
+    if let Some(id) = vol {
+        conn.execute(
+            "UPDATE tachyon_volumes SET state = 'error' WHERE id = ?1",
+            [id],
+        )
+        .map_err(tachyon_core::db::map_sqlite_err)?;
+    }
+    record_event(conn, Utc::now().timestamp(), vol, "error", reason)
 }
 
 /// Walk-mode worker: index the folder, then rescan every `rescan` until stopped.
@@ -367,7 +507,7 @@ mod tests {
     use super::*;
     use crate::volumes::DriveType;
     use std::sync::atomic::AtomicU32;
-    use tachyon_core::db::{get_meta, get_volume};
+    use tachyon_core::db::{get_meta, get_volume, set_meta};
 
     struct Fake {
         mask: AtomicU32,
@@ -450,6 +590,150 @@ mod tests {
         let done = sup.reap();
         assert_eq!(done.len(), 1);
         assert!(done[0].1.is_err());
+    }
+
+    #[test]
+    fn failed_workers_mark_the_volume_record_an_event_and_restart_with_backoff() {
+        let dir = tmp("restart");
+        let db = dir.join("sugu.sqlite");
+        let platform = Arc::new(Fake {
+            mask: AtomicU32::new(1 << 4),
+            drives: Mutex::new(vec![VolumeInfo {
+                mount: r"E:\".into(),
+                fs_name: "exFAT".into(),
+                serial: 7,
+                drive_type: DriveType::Removable,
+            }]),
+        });
+        let vid = {
+            let conn = open_writer(&db, 2000).unwrap();
+            let v = upsert_volume(&conn, r"E:\", Some(7), "walk", None, Some(1), "idle").unwrap();
+            set_meta(&conn, &format!("volume.{v}.phase"), "live").unwrap();
+            v
+        };
+        let cfg = Config {
+            walk_removable: true,
+            ..Config::default()
+        };
+        // Call 1 fails, call 2 returns Ok without a stop request, call 3 runs until stopped.
+        let calls = Arc::new(AtomicU32::new(0));
+        let starts: Arc<Mutex<Vec<std::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+        let (c2, s2) = (Arc::clone(&calls), Arc::clone(&starts));
+        let worker: Arc<WorkerFn> = Arc::new(move |_e, stop| {
+            s2.lock().unwrap().push(std::time::Instant::now());
+            match c2.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(Error::Io {
+                    context: "read USN journal",
+                    source: std::io::Error::other("boom"),
+                }),
+                1 => Ok(()),
+                _ => {
+                    while !stop.wait(Duration::from_millis(5)) {}
+                    Ok(())
+                }
+            }
+        });
+        let stop = StopSignal::new();
+        let (d, c, p, s) = (db.clone(), cfg.clone(), platform.clone(), Arc::clone(&stop));
+        let backoff = [Duration::from_millis(120), Duration::from_millis(240)];
+        let t = std::thread::spawn(move || {
+            run_with_backoff(&d, &c, p, worker, &s, Duration::from_millis(10), &backoff)
+        });
+
+        let conn = open_writer(&db, 2000).unwrap();
+        let wait_for = |f: &dyn Fn() -> bool| {
+            for _ in 0..400 {
+                if f() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+        assert!(wait_for(
+            &|| get_volume(&conn, vid).unwrap().unwrap().state == "error"
+        ));
+        let (kind, detail): (String, String) = conn
+            .query_row(
+                "SELECT kind, detail FROM tachyon_events WHERE volume_id = ?1 ORDER BY id LIMIT 1",
+                [vid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "error");
+        assert!(detail.contains("boom"), "{detail}");
+        assert!(wait_for(&|| calls.load(Ordering::SeqCst) == 3));
+        let errors: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tachyon_events WHERE kind = 'error' AND volume_id = ?1",
+                [vid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(errors, 2, "one event per ended worker");
+        let at = starts.lock().unwrap().clone();
+        assert!(at[1] - at[0] >= Duration::from_millis(120), "first pause");
+        assert!(at[2] - at[1] >= Duration::from_millis(240), "second pause");
+        stop.stop();
+        t.join().unwrap().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "no restart after stop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_stops_workers_even_when_the_loop_fails() {
+        let dir = tmp("failrun");
+        let db = dir.join("sugu.sqlite");
+        let platform = Arc::new(Fake {
+            mask: AtomicU32::new(1 << 4),
+            drives: Mutex::new(vec![VolumeInfo {
+                mount: r"E:\".into(),
+                fs_name: "exFAT".into(),
+                serial: 7,
+                drive_type: DriveType::Removable,
+            }]),
+        });
+        let cfg = Config {
+            walk_removable: true,
+            ..Config::default()
+        };
+        let running = Arc::new(AtomicU32::new(0));
+        let r2 = Arc::clone(&running);
+        let worker: Arc<WorkerFn> = Arc::new(move |_e, stop| {
+            r2.fetch_add(1, Ordering::SeqCst);
+            while !stop.wait(Duration::from_millis(5)) {}
+            r2.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let stop = StopSignal::new();
+        let (d, c, p, s) = (db.clone(), cfg, platform.clone(), Arc::clone(&stop));
+        let t = std::thread::spawn(move || run(&d, &c, p, worker, &s, Duration::from_millis(10)));
+        for _ in 0..300 {
+            if running.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(running.load(Ordering::SeqCst), 1);
+        // Break the loop's next database step: a volume row on E: whose offline marking fails.
+        {
+            let conn = open_writer(&db, 2000).unwrap();
+            upsert_volume(&conn, r"E:\", Some(7), "walk", None, Some(1), "idle").unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_offline BEFORE UPDATE ON tachyon_volumes
+                 BEGIN SELECT RAISE(ABORT, 'forced failure'); END;",
+            )
+            .unwrap();
+        }
+        platform.mask.store(0, Ordering::SeqCst);
+        let res = t.join().unwrap();
+        assert!(res.is_err(), "the loop error is returned");
+        assert_eq!(
+            running.load(Ordering::SeqCst),
+            0,
+            "workers were stopped and joined"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
