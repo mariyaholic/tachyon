@@ -12,3 +12,11 @@
 
 ## Verification
 - (runbook pending)
+
+### state-machines-and-debug (open)
+- From→To: claude.review-impl → claude.tower
+- Done: `docs/state-machines.md` (7 machines, gaps with dispositions); R1-R7 confirmed and fixed; extra fixes: Continue resume left state `indexing`, supervisor start reconcile of offline/serial, sizes `partial` and leftover rows at initial load, cursor ahead of the journal, service exit code and lost STOP, hotkey conflict notice, service state refresh, history cursor reset
+- Next: Windows run of the compile-checked parts (R7 show-from-hotkey-thread, service exit code, size-pass stop, Busy retry under real load); decide on the two deferred walk items (G-V8 long walk transaction, G-V9 walk has no stop check)
+- Files: docs/state-machines.md, crates/core (db/mod.rs, query.rs), crates/idx (busy.rs, supervisor.rs, usn_live.rs, initial.rs, stat_pass.rs, service.rs), crates/app (palette.rs, window/)
+- Verify: fmt --check; clippy -D warnings on host and x86_64-pc-windows-gnu; cargo test --workspace (all pass on Linux, 5 consecutive runs)
+- Blockers: none new; D1 and D4 still await the owner
