@@ -311,6 +311,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
             excludes,
         } => {
             let mut conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
+            tachyon_idx::migrate::ensure_fts_nfc(&mut conn)?;
             let mut merged_excludes = cfg.excludes.clone();
             merged_excludes.extend(excludes);
             if let Some(root) = walk {
@@ -337,6 +338,12 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                 if probe_volume_usn(&vol) != Some(true) {
                     validate_usn_filesystem("unknown")?;
                 }
+                #[cfg(windows)]
+                {
+                    drop(conn);
+                    tachyon_idx::usn_live::index_volume_once(&paths.db, &cfg, &vol)?;
+                    println!("usn index up to date for {vol}");
+                }
                 Ok(Exit::Ok)
             } else {
                 Err(Error::Cli(
@@ -357,8 +364,9 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                 use tachyon_idx::service::apply_service_action;
                 let mut mgr = tachyon_idx::service::WindowsScmManager;
                 let conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
+                // The service host is `tachyon-idx.exe`, installed next to this binary.
                 let exe = std::env::current_exe()
-                    .map(|p| p.display().to_string())
+                    .map(|p| p.with_file_name("tachyon-idx.exe").display().to_string())
                     .unwrap_or_else(|_| "tachyon-idx.exe".to_string());
                 apply_service_action(&mut mgr, act, &exe, Some(&conn), Utc::now().timestamp())?;
                 println!("service {action} ok");

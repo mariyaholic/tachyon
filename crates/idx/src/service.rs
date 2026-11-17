@@ -22,6 +22,11 @@ pub struct ServiceStatus {
     pub last_cursor: i64,
 }
 
+/// Command line the service control manager launches: the quoted exe, then `service-run`.
+pub fn service_command_line(bin_path: &str) -> String {
+    format!("\"{bin_path}\" service-run")
+}
+
 /// Abstracts service manager commands for clean unit testing and Windows `sc.exe` delegation.
 pub trait ServiceManager {
     fn install(&mut self, bin_path: &str) -> Result<()>;
@@ -121,10 +126,13 @@ pub struct WindowsScmManager;
 #[cfg(windows)]
 impl ServiceManager for WindowsScmManager {
     fn install(&mut self, bin_path: &str) -> Result<()> {
+        // `sc` wants `binPath=` and its value as separate arguments. The service host entry
+        // point is `service-run`.
         run_sc(&[
             "create",
             SERVICE_NAME,
-            &format!("binPath= \"{bin_path}\""),
+            "binPath=",
+            &service_command_line(bin_path),
             "start=",
             "auto",
         ])
@@ -175,5 +183,176 @@ fn run_sc(args: &[&str]) -> Result<()> {
             stdout.trim(),
             stderr.trim()
         )))
+    }
+}
+
+#[cfg(windows)]
+pub use host::run_service_dispatcher;
+
+/// Service entry point (`tachyon-idx service-run`): `StartServiceCtrlDispatcherW`, stop and
+/// shutdown controls, and the supervisor on its own thread.
+#[cfg(windows)]
+mod host {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    use windows_sys::Win32::System::Services::{
+        RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+        SERVICE_WIN32_OWN_PROCESS,
+    };
+
+    use tachyon_core::config::Config;
+    use tachyon_core::exit::{Error, Result};
+
+    use super::SERVICE_NAME;
+    use crate::supervisor::{default_worker, run, RealPlatform, StopSignal, DRIVE_POLL};
+
+    const NO_ERROR: u32 = 0;
+    const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+    const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
+
+    static CONTEXT: OnceLock<(PathBuf, Config)> = OnceLock::new();
+    static STOP: OnceLock<Arc<StopSignal>> = OnceLock::new();
+    static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static STATE: AtomicU32 = AtomicU32::new(SERVICE_START_PENDING);
+
+    fn wide_name() -> Vec<u16> {
+        SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn report(state: u32, accepted: u32, wait_hint: u32) {
+        STATE.store(state, Ordering::SeqCst);
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: accepted,
+            dwWin32ExitCode: NO_ERROR,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: 0,
+            dwWaitHint: wait_hint,
+        };
+        let handle = STATUS_HANDLE.load(Ordering::SeqCst) as *mut c_void;
+        if !handle.is_null() {
+            // SAFETY: `handle` came from RegisterServiceCtrlHandlerExW and `status` is valid.
+            unsafe {
+                SetServiceStatus(handle, &status);
+            }
+        }
+    }
+
+    unsafe extern "system" fn ctrl_handler(
+        control: u32,
+        _event: u32,
+        _data: *mut c_void,
+        _ctx: *mut c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                report(SERVICE_STOP_PENDING, 0, 15_000);
+                if let Some(stop) = STOP.get() {
+                    stop.stop();
+                }
+                NO_ERROR
+            }
+            SERVICE_CONTROL_INTERROGATE => {
+                let state = STATE.load(Ordering::SeqCst);
+                let accepted = if state == SERVICE_RUNNING {
+                    SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+                } else {
+                    0
+                };
+                report(state, accepted, 0);
+                NO_ERROR
+            }
+            _ => ERROR_CALL_NOT_IMPLEMENTED,
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+        let name = wide_name();
+        // SAFETY: `name` is NUL-terminated; the handler is a valid extern fn.
+        let handle =
+            unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(ctrl_handler), null_mut()) };
+        if handle.is_null() {
+            return;
+        }
+        STATUS_HANDLE.store(handle as usize, Ordering::SeqCst);
+        report(SERVICE_START_PENDING, 0, 10_000);
+
+        let stop = StopSignal::new();
+        let _ = STOP.set(Arc::clone(&stop));
+        let Some((db, cfg)) = CONTEXT.get() else {
+            report(SERVICE_STOPPED, 0, 0);
+            return;
+        };
+        let (db, cfg, stop2) = (db.clone(), cfg.clone(), Arc::clone(&stop));
+        let worker = std::thread::spawn(move || {
+            let w = default_worker(&db, &cfg);
+            if let Err(e) = run(&db, &cfg, Arc::new(RealPlatform), w, &stop2, DRIVE_POLL) {
+                eprintln!("tachyon-idx: supervisor ended: {e}");
+            }
+        });
+        report(
+            SERVICE_RUNNING,
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+            0,
+        );
+        let _ = worker.join();
+        report(SERVICE_STOPPED, 0, 0);
+    }
+
+    /// Blocks until the service stops. Fails with `Unsupported` when started from a console.
+    pub fn run_service_dispatcher(db_path: PathBuf, cfg: Config) -> Result<()> {
+        let _ = CONTEXT.set((db_path, cfg));
+        let mut name = wide_name();
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: name.as_mut_ptr(),
+                lpServiceProc: Some(service_main),
+            },
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: null_mut(),
+                lpServiceProc: None,
+            },
+        ];
+        // SAFETY: `table` is a NULL-terminated array that outlives the call.
+        let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) {
+                return Err(Error::Unsupported(
+                    "service-run must be started by the service control manager; use `tachyon-idx run` in a console"
+                        .to_string(),
+                ));
+            }
+            return Err(Error::Io {
+                context: "StartServiceCtrlDispatcherW",
+                source: err,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn service_command_line_quotes_the_path_and_adds_service_run() {
+        let line = service_command_line("C:/Program Files/Uika/tachyon-idx.exe");
+        assert_eq!(
+            line,
+            "\"C:/Program Files/Uika/tachyon-idx.exe\" service-run"
+        );
     }
 }

@@ -217,6 +217,92 @@ pub fn walk_directory(
     })
 }
 
+/// Indexes the subtree below `dir_path` on a USN volume, keyed by real FRNs from `frn_of`
+/// (a directory that was moved in from an excluded or unindexed area has no rows yet). Reparse
+/// points are never followed. The directory's own row is already written by the USN batch.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_subtree(
+    conn: &mut Connection,
+    volume_id: i64,
+    mount: &str,
+    dir_path: &Path,
+    dir_frn: i64,
+    dir_depth: i64,
+    options: &WalkOptions,
+    frn_of: &dyn Fn(&Path) -> Option<i64>,
+) -> Result<usize> {
+    let matcher = Excludes::new(options.excludes.clone(), options.default_excludes);
+    let mount_len = mount.trim_end_matches(['\\', '/']).len();
+    let tx = conn.transaction().map_err(map_sqlite_err)?;
+    let mut queue: VecDeque<(PathBuf, i64, i64)> = VecDeque::new();
+    queue.push_back((dir_path.to_path_buf(), dir_frn, dir_depth));
+    let mut inserted = 0usize;
+    while let Some((path, parent_frn, depth)) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let child_str = child.to_string_lossy().into_owned();
+            let rel = child_str.get(mount_len..).unwrap_or(&child_str);
+            if matcher.is_excluded(&name, &child_str, rel) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                continue;
+            }
+            let Some(frn) = frn_of(&child) else { continue };
+            let kind = if meta.is_dir() { "dir" } else { "file" };
+            let size = (kind == "file").then_some(meta.len() as i64);
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            tx.execute(
+                "INSERT INTO tachyon_files (volume_id, frn, parent_frn, name, depth, kind, size, mtime, attrs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(volume_id, frn) DO UPDATE SET
+                   parent_frn = excluded.parent_frn, name = excluded.name, depth = excluded.depth,
+                   kind = excluded.kind, size = excluded.size, mtime = excluded.mtime,
+                   attrs = excluded.attrs",
+                params![
+                    volume_id,
+                    frn,
+                    parent_frn,
+                    name,
+                    depth + 1,
+                    kind,
+                    size,
+                    mtime,
+                    file_attributes(&meta)
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "DELETE FROM tachyon_fts WHERE volume_id = ?1 AND frn = ?2",
+                params![volume_id, frn],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES (?1, ?2, ?3, ?4)",
+                params![fold::nfc(&name), child_str, volume_id, frn],
+            )
+            .map_err(map_sqlite_err)?;
+            inserted += 1;
+            if kind == "dir" {
+                queue.push_back((child, frn, depth + 1));
+            }
+        }
+    }
+    tx.commit().map_err(map_sqlite_err)?;
+    Ok(inserted)
+}
+
 pub fn stable_walk_id(mount: &str, path: &str) -> i64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in mount.as_bytes().iter().chain(path.as_bytes()) {
@@ -259,4 +345,45 @@ fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tachyon_core::db::{open_writer, upsert_volume};
+
+    #[test]
+    fn subtree_walk_writes_frn_keyed_rows_and_honours_excludes() {
+        let base = std::env::temp_dir().join(format!("tachyon-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("moved");
+        std::fs::create_dir_all(root.join("inner")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("inner/a.txt"), b"abc").unwrap();
+        std::fs::write(root.join("node_modules/x.js"), b"x").unwrap();
+        let mut conn = open_writer(&base.join("sugu.sqlite"), 2000).unwrap();
+        let mount = base.to_string_lossy().into_owned();
+        let vol = upsert_volume(&conn, &mount, Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        let opts = WalkOptions {
+            default_excludes: true,
+            ..Default::default()
+        };
+        let frn_of = |p: &Path| Some(stable_walk_id("t", &p.to_string_lossy()));
+        let n = walk_subtree(&mut conn, vol, &mount, &root, 77, 1, &opts, &frn_of).unwrap();
+        assert_eq!(n, 2);
+        let rows: Vec<(String, i64, i64, Option<i64>)> = conn
+            .prepare("SELECT name, depth, parent_frn, size FROM tachyon_files ORDER BY depth")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows[0].0, "inner");
+        assert_eq!((rows[0].1, rows[0].2), (2, 77));
+        assert_eq!(
+            (rows[1].0.as_str(), rows[1].1, rows[1].3),
+            ("a.txt", 3, Some(3))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
