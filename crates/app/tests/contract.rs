@@ -330,6 +330,7 @@ fn next_usn_persisted_after_commit() {
 }
 
 #[test]
+#[cfg(windows)]
 fn walk_skips_reparse_points_by_default() {
     let dir = temp_dir("walk-reparse");
     let db = dir.join("sugu.sqlite");
@@ -366,6 +367,7 @@ fn walk_skips_reparse_points_by_default() {
 }
 
 #[test]
+#[cfg(windows)]
 fn walk_follow_links_detects_cycle() {
     let dir = temp_dir("walk-cycle");
     let db = dir.join("sugu.sqlite");

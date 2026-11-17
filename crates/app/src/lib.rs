@@ -16,7 +16,7 @@ use tachyon_core::exit::{Error, Exit, Result};
 use tachyon_core::paths::{PathEnvironment, Paths};
 use tachyon_core::probe::{build_probe_doc, status_probe_exit};
 use tachyon_core::query::{query_index, QueryFilter};
-use tachyon_idx::service::{apply_service_action, ServiceAction};
+use tachyon_idx::service::ServiceAction;
 use tachyon_idx::usn::{probe_volume_usn, validate_usn_filesystem};
 use tachyon_idx::walk::{walk_directory, WalkOptions};
 
@@ -256,6 +256,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
             };
             #[cfg(windows)]
             {
+                use tachyon_idx::service::apply_service_action;
                 let mut mgr = tachyon_idx::service::WindowsScmManager;
                 let conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
                 let exe = std::env::current_exe()
