@@ -26,9 +26,17 @@
 - Verify: fmt --check; clippy -D warnings on host and x86_64-pc-windows-gnu; cargo test --workspace
 - Blockers: none
 
+### palette-motion (open)
+- From→To: claude.tower → claude.tower
+- Done: entrance edge (70 ms, stays drawn) and selection slide (50 ms) in `motion.rs`, skipped when the OS animation setting is off; DWM open and close transitions turned off; brand design system kept outside the repo (claude.ai artifact "Tachyon")
+- Next: watch both on real Windows at 60 Hz and above; confirm the DWM attribute removes the OS fade
+- Files: crates/app/src/motion.rs, crates/app/src/window/{ui,mod}.rs, Cargo.toml, docs/architecture-baseline.md
+- Verify: motion unit tests; Wine run shows intermediate selection positions over about three 60 fps frames per key press
+- Blockers: none
+
 ## Verification
 - Linux gate: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; the same with `--target x86_64-pc-windows-gnu`; `cargo test --workspace`
 - Windows binaries under Wine: `scripts/wine-check.sh` (needs wine64, mingw, the gnu target). Expected: everything passes except the two junction tests (Wine's `mklink /J` creates nothing)
 - Wine smoke run 2026-11-18, release `.exe` files: walk index, query, Unicode and accent-insensitive search, exit 7/0, `why`, `--volume C` reaching the journal call (Wine has none: exit 4), service install/start/stop/remove with `--home` in the registered command line and the service writing the user's `sugu.sqlite`, the palette window (search, highlight, Esc hides, a second launch shows it, uika and tachyon faces in dark and light, settings reload on show)
-- Still needs real Windows: the USN journal (initial load, live create/rename/delete, rowid conversion timing on a real index), LocalSystem service paths, junction tests, `Ctrl+Alt+Space` delivery (Wine under Xvfb did not deliver `WM_HOTKEY` from xdotool; a second launch shows the window through the same path), the 30 MB palette budget (Wine's RSS includes Wine itself)
+- Still needs real Windows: palette motion timing and the DWM transition switch, the USN journal (initial load, live create/rename/delete, rowid conversion timing on a real index), LocalSystem service paths, junction tests, `Ctrl+Alt+Space` delivery (Wine under Xvfb did not deliver `WM_HOTKEY` from xdotool; a second launch shows the window through the same path), the 30 MB palette budget (Wine's RSS includes Wine itself)
 - GitHub Actions `windows` workflow (`.github/workflows/windows.yml`) runs all of the above on windows-latest once Actions billing allows a runner

@@ -42,6 +42,8 @@ pub struct PaletteApp {
     rebind: Arc<Mutex<Option<crate::hotkey::HotkeyBinding>>>,
     hotkey_thread: u32,
     hide_requested: bool,
+    motion: crate::motion::Motion,
+    os_transitions_off: bool,
 }
 
 pub fn run(paths: Paths, config: ConfigCache, background: bool) -> Result<()> {
@@ -92,6 +94,8 @@ pub fn run(paths: Paths, config: ConfigCache, background: bool) -> Result<()> {
                 rx,
                 visible: !background,
                 shown_at: None,
+                motion: crate::motion::Motion::default(),
+                os_transitions_off: false,
                 pending_focus: !background,
                 pending_place: !background,
                 requery: false,
@@ -137,6 +141,13 @@ impl eframe::App for PaletteApp {
                 }
             }
         }
+        if !self.os_transitions_off {
+            // The window exists hidden from start-up, so this lands before the first show.
+            if let Some(hwnd) = ui::find_window() {
+                ui::disable_os_transitions(hwnd);
+                self.os_transitions_off = true;
+            }
+        }
         if !self.visible {
             return;
         }
@@ -160,6 +171,7 @@ impl eframe::App for PaletteApp {
         ui::draw(
             ctx,
             &mut self.ctl,
+            &mut self.motion,
             &mut self.requery,
             &mut self.hide_requested,
         );
@@ -205,7 +217,10 @@ impl PaletteApp {
         self.hide_requested = false;
         self.pending_place = true;
         self.pending_focus = true;
-        self.shown_at = Some(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.shown_at = Some(now);
+        self.motion
+            .on_show(ui::client_area_animation(), self.ctl.state.selected, now);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.request_repaint();
     }

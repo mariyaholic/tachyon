@@ -11,6 +11,7 @@ use tachyon_core::config::{ThemeFamily, ThemeSetting};
 use tachyon_core::query::QueryResultRow;
 use tachyon_core::query_lang;
 
+use crate::motion::Motion;
 use crate::palette::{Command, Key as PKey, Mods, PaletteController};
 use crate::scope;
 use crate::text::{ellipsize_middle, match_spans};
@@ -109,6 +110,43 @@ pub fn system_uses_light_theme() -> Option<bool> {
         )
     };
     (rc == 0).then_some(data != 0)
+}
+
+/// Windows' "Animate controls and elements inside windows" setting. Off means the palette skips
+/// its own motion. When the setting cannot be read, motion stays on.
+pub fn client_area_animation() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+    };
+    let mut on: i32 = 1;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL into `on`.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut on as *mut i32).cast(),
+            0,
+        )
+    };
+    ok == 0 || on != 0
+}
+
+/// Turns off the open and close transition Windows may add to the palette window, so the only
+/// motion is the palette's own. Idempotent; a failure leaves the OS default.
+pub fn disable_os_transitions(hwnd: isize) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED,
+    };
+    let on: i32 = 1;
+    // SAFETY: the attribute takes one BOOL; a stale handle makes the call fail harmlessly.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            (&on as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
 }
 
 pub fn find_window() -> Option<isize> {
@@ -236,7 +274,14 @@ thread_local! {
     static DRAG_STARTED: Cell<bool> = const { Cell::new(false) };
 }
 
-pub fn draw(ctx: &egui::Context, ctl: &mut PaletteController, requery: &mut bool, hide: &mut bool) {
+pub fn draw(
+    ctx: &egui::Context,
+    ctl: &mut PaletteController,
+    motion: &mut Motion,
+    requery: &mut bool,
+    hide: &mut bool,
+) {
+    let now = std::time::Instant::now();
     let prev_selected = ctl.state.selected;
     let cmd = consume(ctx, ctl);
     let mut run_search = std::mem::take(requery);
@@ -300,7 +345,10 @@ pub fn draw(ctx: &egui::Context, ctl: &mut PaletteController, requery: &mut bool
             if let Err(e) = ctl.search() {
                 ctl.state.notice = Some(e.to_string());
             }
+            // A new result list is a new page: the selection appears on it, it does not travel.
+            motion.snap(ctl.state.selected);
         }
+        motion.select(ctl.state.selected, now);
         ui.add_space(6.0);
 
         let footer_h = 22.0;
@@ -314,6 +362,15 @@ pub fn draw(ctx: &egui::Context, ctl: &mut PaletteController, requery: &mut bool
                 if let Some(t) = ctl.state.empty_text() {
                     ui.colored_label(c(theme::active().muted), t);
                 }
+                if !ctl.state.results.is_empty() {
+                    let origin = ui.cursor().min;
+                    let y = origin.y + motion.selection(now) * ROW_HEIGHT;
+                    let row_rect = egui::Rect::from_min_size(
+                        egui::pos2(origin.x, y),
+                        Vec2::new(ui.available_width(), ROW_HEIGHT),
+                    );
+                    paint_selection(ui, row_rect, motion.entrance(now));
+                }
                 for (i, row) in ctl.state.results.iter().enumerate() {
                     let selected = i == ctl.state.selected;
                     let pinned = ctl.state.is_pinned(row);
@@ -321,7 +378,7 @@ pub fn draw(ctx: &egui::Context, ctl: &mut PaletteController, requery: &mut bool
                         Vec2::new(ui.available_width(), ROW_HEIGHT),
                         Sense::click_and_drag(),
                     );
-                    paint_row(ui, rect, row, &plan, selected, pinned);
+                    paint_row(ui, rect, row, &plan, pinned);
                     resp.widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::WidgetType::Button,
@@ -376,6 +433,10 @@ pub fn draw(ctx: &egui::Context, ctl: &mut PaletteController, requery: &mut bool
             });
         });
     });
+    paint_entrance_edge(ctx, motion.entrance(now));
+    if motion.running(now) {
+        ctx.request_repaint();
+    }
 }
 
 fn drag_out_if_needed(ui: &egui::Ui, resp: &egui::Response, row: &QueryResultRow) {
@@ -400,20 +461,35 @@ fn drag_out_if_needed(ui: &egui::Ui, resp: &egui::Response, row: &QueryResultRow
     }
 }
 
+/// The selected row's fill and accent bar, drawn under the rows at the slide position. During the
+/// entrance the bar grows down from the top with the edge streak.
+fn paint_selection(ui: &egui::Ui, rect: egui::Rect, entrance: f32) {
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, c(theme::active().panel_2));
+    let bar = egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height() * entrance));
+    p.rect_filled(bar, 1.0, c(theme::active().accent));
+}
+
+/// The 2px accent edge across the top of the window: it draws in from the left on show and then
+/// stays as the window's top edge.
+fn paint_entrance_edge(ctx: &egui::Context, entrance: f32) {
+    let screen = ctx.screen_rect();
+    let edge = egui::Rect::from_min_size(screen.min, Vec2::new(screen.width() * entrance, 2.0));
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        Id::new("entrance-edge"),
+    ))
+    .rect_filled(edge, 0.0, c(theme::active().accent));
+}
+
 fn paint_row(
     ui: &egui::Ui,
     rect: egui::Rect,
     row: &QueryResultRow,
     plan: &query_lang::QueryPlan,
-    selected: bool,
     pinned: bool,
 ) {
     let p = ui.painter();
-    if selected {
-        p.rect_filled(rect, 4.0, c(theme::active().panel_2));
-        let bar = egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height()));
-        p.rect_filled(bar, 1.0, c(theme::active().accent));
-    }
     let left = rect.left() + 12.0;
 
     let mut job = LayoutJob::default();

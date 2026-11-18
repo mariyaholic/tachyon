@@ -4,6 +4,7 @@ pub mod actions;
 pub mod autostart;
 pub mod focus;
 pub mod hotkey;
+pub mod motion;
 pub mod palette;
 pub mod placement;
 pub mod scope;

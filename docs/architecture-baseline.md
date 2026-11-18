@@ -422,4 +422,10 @@ silent, ambiguous or could not be followed as written.
 - **egui theme pin (2026-11-18).** egui follows the OS theme between its own dark and light
   styles. `install_style` pins egui to the resolved face and styles that face, so a light OS no
   longer swaps in egui's unstyled light style.
+- **Palette motion (2026-11-18).** The palette had no motion. It now has two short ones
+  (`crates/app/src/motion.rs`): on show, a 2px accent edge draws across the top in 70 ms and stays,
+  and the selection bar grows with it; the selection slides between rows in 50 ms, while new result
+  lists and jumps of more than three rows snap. Hiding stays instant. Input is never delayed. Both
+  are skipped when Windows' "Animate controls and elements inside windows" is off. The window also
+  sets `DWMWA_TRANSITIONS_FORCEDISABLED`, so Windows adds no open or close effect of its own.
 
