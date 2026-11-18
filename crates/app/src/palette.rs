@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
@@ -14,6 +15,7 @@ use tachyon_core::fold;
 use tachyon_core::paths::Paths;
 use tachyon_core::programs::{load_programs, roots as program_roots, ProgramEnv, ProgramRoot};
 use tachyon_core::query::{query_with, QueryContext, QueryFilter, QueryResponse, QueryResultRow};
+use tachyon_core::refresh::{self, index_mark, IndexMark};
 use tachyon_core::ui_db::{query_key, UiLedger, LAUNCH_CANDIDATES};
 use tachyon_idx::service::ServiceState;
 
@@ -394,7 +396,22 @@ pub struct PaletteController {
     page: usize,
     pub env: ProgramEnv,
     pub service: ServiceState,
+    watch: Option<RefreshWatch>,
 }
+
+/// After a stale answer the palette asks the indexer to catch up and watches the index mark.
+/// When the mark moves it runs the same query again in place (owner decision 5, 2026-11-18).
+#[derive(Debug, Clone, Copy)]
+struct RefreshWatch {
+    mark: IndexMark,
+    since: Instant,
+    checked: Instant,
+}
+
+/// How often a visible palette reads the index mark while a refresh is pending.
+pub const REFRESH_CHECK: Duration = Duration::from_secs(1);
+/// A refresh that has not landed by then is dropped; the next stale answer starts another.
+pub const REFRESH_GIVE_UP: Duration = Duration::from_secs(120);
 
 impl PaletteController {
     pub fn new(paths: Paths, config: ConfigCache, env: ProgramEnv) -> Self {
@@ -411,6 +428,7 @@ impl PaletteController {
             page: 0,
             env,
             service: ServiceState::Unknown,
+            watch: None,
         }
     }
 
@@ -438,6 +456,7 @@ impl PaletteController {
         }
         self.state.reset_for_show();
         self.page = 0;
+        self.watch = None;
     }
 
     fn now() -> i64 {
@@ -501,9 +520,92 @@ impl PaletteController {
             ..Default::default()
         };
         let resp = query_with(conn, &self.state.input, &filter, &mut ctx)?;
+        let stale = resp.stale;
         self.state.apply_response(resp, append);
         self.prune_missing();
+        if stale && self.watch.is_none() {
+            self.start_watch();
+        } else if !stale {
+            self.watch = None;
+        }
         Ok(())
+    }
+
+    fn start_watch(&mut self) {
+        let Some(mark) = self.conn.as_ref().and_then(|c| index_mark(c).ok()) else {
+            return;
+        };
+        refresh::request(&self.paths.db);
+        let now = Instant::now();
+        self.watch = Some(RefreshWatch {
+            mark,
+            since: now,
+            checked: now,
+        });
+    }
+
+    /// True while a refresh is pending; the window then repaints every [`REFRESH_CHECK`].
+    pub fn refresh_pending(&self) -> bool {
+        self.watch.is_some()
+    }
+
+    /// Checks the index mark at most every [`REFRESH_CHECK`]. When it moved, runs the current
+    /// input again and keeps the selected path selected, so the list updates without a jump.
+    /// Returns true when the results were replaced.
+    pub fn poll_refresh(&mut self) -> bool {
+        let Some(mut w) = self.watch else {
+            return false;
+        };
+        if w.checked.elapsed() < REFRESH_CHECK {
+            return false;
+        }
+        if w.since.elapsed() >= REFRESH_GIVE_UP {
+            self.watch = None;
+            return false;
+        }
+        w.checked = Instant::now();
+        self.watch = Some(w);
+        let Some(mark) = self.conn.as_ref().and_then(|c| index_mark(c).ok()) else {
+            return false;
+        };
+        if mark == w.mark {
+            return false;
+        }
+        if mark.settled() {
+            self.watch = None;
+        } else if let Some(x) = self.watch.as_mut() {
+            x.mark = mark;
+        }
+        if self.state.input.trim().is_empty() {
+            return false;
+        }
+        let keep = self.state.selected_result().map(|r| r.path.clone());
+        let shown = self.state.results.len();
+        let watch = self.watch;
+        self.page = 0;
+        if self.run_query(false).is_err() {
+            return false;
+        }
+        // `run_query` restarts or clears the watch from the new answer; the mark decides here.
+        self.watch = watch;
+        while self.state.more && self.state.results.len() < shown {
+            let before = self.state.results.len();
+            if self.load_more().is_err() || self.state.results.len() == before {
+                break;
+            }
+            self.watch = watch;
+        }
+        if let Some(path) = keep {
+            if let Some(i) = self.state.results.iter().position(|r| r.path == path) {
+                self.state.selected = i;
+            } else {
+                self.state.selected = self
+                    .state
+                    .selected
+                    .min(self.state.results.len().saturating_sub(1));
+            }
+        }
+        true
     }
 
     /// Drops ledger-sourced rows (no volume) whose file is gone, and forgets them.
@@ -869,6 +971,56 @@ mod tests {
         c.set_scope(None);
         c.search().unwrap();
         assert_eq!(c.state.results.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_answer_requests_a_refresh_and_requeries_in_place() {
+        let (dir, mut conn) = db("refresh");
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        for n in ["notes_a.txt", "notes_b.txt"] {
+            std::fs::write(tree.join(n), b"x").unwrap();
+        }
+        let opts = tachyon_idx::walk::WalkOptions {
+            rebuild: true,
+            ..Default::default()
+        };
+        tachyon_idx::walk::walk_directory(&mut conn, &tree, &opts, 1).unwrap();
+        conn.execute("UPDATE tachyon_volumes SET state = 'stale'", [])
+            .unwrap();
+        let paths = Paths::from_home(dir.clone());
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut c = PaletteController::new(paths.clone(), cfg, ProgramEnv::default());
+        c.on_show();
+        c.state.input = "notes".into();
+        c.search().unwrap();
+        assert!(c.state.stale);
+        assert!(c.refresh_pending());
+        assert!(
+            refresh::requested_at(&paths.db).is_some(),
+            "request written"
+        );
+        c.state.selected = 1;
+        let picked = c.state.results[1].path.clone();
+
+        // Nothing moved yet: no requery.
+        c.watch.as_mut().unwrap().checked -= REFRESH_CHECK;
+        assert!(!c.poll_refresh());
+
+        // The indexer catches up and finds a new file.
+        std::fs::write(tree.join("notes_c.txt"), b"x").unwrap();
+        tachyon_idx::walk::walk_directory(&mut conn, &tree, &opts, 2).unwrap();
+        c.watch.as_mut().unwrap().checked -= REFRESH_CHECK;
+        assert!(c.poll_refresh());
+        assert_eq!(c.state.results.len(), 3);
+        assert!(!c.state.stale);
+        assert_eq!(
+            c.state.selected_result().unwrap().path,
+            picked,
+            "selection kept"
+        );
+        assert!(!c.refresh_pending(), "settled index ends the watch");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

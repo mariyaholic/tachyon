@@ -15,7 +15,8 @@ pub fn ensure_fts_nfc(conn: &mut Connection) -> Result<usize> {
         return Ok(0);
     }
     let mut rewritten = 0usize;
-    let mut last_rowid = 0i64;
+    // Walk volumes use negative rowids, so the scan starts at the lowest one.
+    let mut last_rowid = i64::MIN;
     loop {
         let batch: Vec<(i64, String)> = {
             let mut stmt = conn

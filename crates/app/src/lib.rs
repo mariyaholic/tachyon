@@ -299,6 +299,11 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                     );
                 }
             }
+            // The answer above is already out. A stale index also asks the indexer to catch up,
+            // so the next query is fresh; the request is a file touch and never blocks.
+            if resp.stale && tachyon_core::refresh::request(&paths.db) && !json && !null {
+                eprintln!("tachyon: index may be behind; asked the indexer to catch up");
+            }
             Ok(Exit::Ok)
         }
         Command::Open { target } => {

@@ -147,6 +147,12 @@ impl eframe::App for PaletteApp {
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        // A stale answer stays on screen; when the indexer catches up, the same query runs again
+        // in place. The check is a one-row read once a second, and only while visible.
+        self.ctl.poll_refresh();
+        if self.ctl.refresh_pending() {
+            ctx.request_repaint_after(crate::palette::REFRESH_CHECK);
+        }
         ui::draw(
             ctx,
             &mut self.ctl,

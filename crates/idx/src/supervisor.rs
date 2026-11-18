@@ -26,7 +26,7 @@ use crate::usn_live::set_phase;
 use crate::volumes::{
     diff_drive_masks, mark_offline, mark_online, plan, Arrival, Mode, PlanEntry, VolumeInfo,
 };
-use crate::walk::{walk_directory, WalkOptions};
+use crate::walk::{walk_directory_until, WalkOptions};
 
 /// Drive poll interval.
 pub const DRIVE_POLL: Duration = Duration::from_secs(10);
@@ -42,12 +42,24 @@ pub const HEALTHY_RUN: Duration = Duration::from_secs(10 * 60);
 /// Walk-mode volumes are rescanned this often (they have no journal).
 pub const WALK_RESCAN: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// Stop flag that a sleeping thread can wait on.
+/// A walk volume rescans early on a refresh request only when its last walk ended this long ago.
+pub const MIN_REFRESH_GAP: Duration = Duration::from_secs(60);
+
+/// Stop flag that a sleeping thread can wait on. A poke wakes a sleeper without stopping it.
 #[derive(Debug, Default)]
 pub struct StopSignal {
     flag: AtomicBool,
+    poked: AtomicBool,
     lock: Mutex<()>,
     cv: Condvar,
+}
+
+/// How [`StopSignal::wait_or_poke`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    Stopped,
+    Poked,
+    Timeout,
 }
 
 impl StopSignal {
@@ -63,6 +75,30 @@ impl StopSignal {
 
     pub fn is_stopped(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Wakes a thread in [`StopSignal::wait_or_poke`] (a refresh request).
+    pub fn poke(&self) {
+        self.poked.store(true, Ordering::SeqCst);
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
+    /// Sleeps up to `d`, waking early on stop or poke. A poke is consumed by the wait it ends.
+    pub fn wait_or_poke(&self, d: Duration) -> Wake {
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let woke = |_: &mut ()| !self.is_stopped() && !self.poked.load(Ordering::SeqCst);
+        let _ = self
+            .cv
+            .wait_timeout_while(guard, d, woke)
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_stopped() {
+            Wake::Stopped
+        } else if self.poked.swap(false, Ordering::SeqCst) {
+            Wake::Poked
+        } else {
+            Wake::Timeout
+        }
     }
 
     /// Sleeps up to `d`; returns true when stopped (immediately or during the wait).
@@ -231,6 +267,13 @@ impl Supervisor {
     }
 
     /// Signals every worker, interrupts blocked reads, joins them all.
+    /// Passes a refresh request to every running worker.
+    pub fn poke_all(&self) {
+        for t in self.tasks.values() {
+            t.stop.poke();
+        }
+    }
+
     pub fn shutdown(&mut self, platform: &dyn Platform) {
         for t in self.tasks.values() {
             t.stop.stop();
@@ -293,6 +336,7 @@ pub fn run_with_backoff(
     let mut sup = Supervisor::new(worker);
     // Whatever ends the loop, workers are stopped and joined before `run` returns.
     let outcome = supervise(
+        db_path,
         &mut conn,
         &mut sup,
         cfg,
@@ -305,7 +349,13 @@ pub fn run_with_backoff(
     outcome
 }
 
+fn request_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn supervise(
+    db_path: &Path,
     conn: &mut rusqlite::Connection,
     sup: &mut Supervisor,
     cfg: &Config,
@@ -322,8 +372,20 @@ fn supervise(
     }
     let mut failures: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending: BTreeMap<String, Pending> = BTreeMap::new();
+    let request_file = tachyon_core::refresh::request_path(db_path);
+    let mut seen_request = request_mtime(&request_file);
 
     while !stop.wait(poll) {
+        let req = request_mtime(&request_file);
+        if req != seen_request {
+            seen_request = req;
+            // A reader saw a stale answer: wake walk workers and retry failed ones now.
+            sup.poke_all();
+            let now = Instant::now();
+            for p in pending.values_mut() {
+                p.due = p.due.min(now);
+            }
+        }
         for r in sup.reap_detailed() {
             if stop.is_stopped() {
                 break;
@@ -489,12 +551,16 @@ pub fn run_walk_volume(
         if stop.is_stopped() {
             return Ok(());
         }
-        let report = walk_directory(
+        let report = walk_directory_until(
             &mut conn,
             Path::new(&entry.mount),
             &opts,
             Utc::now().timestamp(),
+            &|| stop.is_stopped(),
         )?;
+        if report.cancelled {
+            return Ok(());
+        }
         let vol = upsert_volume(
             &conn,
             &entry.mount,
@@ -507,8 +573,15 @@ pub fn run_walk_volume(
         debug_assert_eq!(vol, report.volume_id);
         set_phase(&conn, vol, "walk")?;
         set_sizes_complete(&conn, vol)?;
-        if stop.wait(rescan) {
-            return Ok(());
+        let done = Instant::now();
+        let due = done + rescan;
+        loop {
+            match stop.wait_or_poke(due.saturating_duration_since(Instant::now())) {
+                Wake::Stopped => return Ok(()),
+                Wake::Timeout => break,
+                Wake::Poked if done.elapsed() >= MIN_REFRESH_GAP => break,
+                Wake::Poked => {}
+            }
         }
     }
 }
@@ -566,6 +639,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_poke_wakes_one_wait_without_stopping() {
+        let s = StopSignal::new();
+        let s2 = s.clone();
+        let t = std::thread::spawn(move || s2.wait_or_poke(Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(30));
+        s.poke();
+        assert_eq!(t.join().unwrap(), Wake::Poked);
+        assert!(!s.is_stopped());
+        assert_eq!(
+            s.wait_or_poke(Duration::from_millis(5)),
+            Wake::Timeout,
+            "poke consumed"
+        );
+        s.stop();
+        assert_eq!(s.wait_or_poke(Duration::from_secs(30)), Wake::Stopped);
+    }
+
+    #[test]
+    fn a_refresh_request_retries_a_failed_worker_at_once() {
+        let d = tmp("poke-retry");
+        let db = d.join("sugu.sqlite");
+        let c = Config {
+            roots: vec![d.join("w").to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        std::fs::create_dir_all(d.join("w")).unwrap();
+        let starts = Arc::new(Mutex::new(0usize));
+        let st = starts.clone();
+        let worker: Arc<WorkerFn> = Arc::new(move |_e, _stop| {
+            *st.lock().unwrap() += 1;
+            Err(Error::Busy("scripted".into()))
+        });
+        let p: Arc<dyn Platform> = Arc::new(Fake {
+            mask: AtomicU32::new(0),
+            drives: Mutex::new(Vec::new()),
+        });
+        let s = StopSignal::new();
+        let (s2, d2) = (s.clone(), db.clone());
+        let backoff = [Duration::from_secs(600)];
+        let t = std::thread::spawn(move || {
+            run_with_backoff(&d2, &c, p, worker, &s2, Duration::from_millis(10), &backoff)
+        });
+        let wait_for = |n: usize| {
+            for _ in 0..300 {
+                if *starts.lock().unwrap() >= n {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+        assert!(wait_for(1));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(*starts.lock().unwrap(), 1, "the 600 s backoff holds");
+        assert!(tachyon_core::refresh::request(&db));
+        assert!(wait_for(2), "the request cut the backoff short");
+        s.stop();
+        t.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
