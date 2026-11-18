@@ -11,12 +11,43 @@ use toml::{Table, Value};
 
 use crate::exit::{Error, Result};
 
-/// Palette theme setting. `System` follows the OS but resolves to dark until canon light tokens
-/// exist in `theme.rs` (baseline D4).
+/// Light or dark face. `System` follows the Windows app theme (`AppsUseLightTheme`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeSetting {
     System,
     Dark,
+    Light,
+}
+
+/// Colour family; each has a dark and a light face (`crates/app/src/theme.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeFamily {
+    #[default]
+    Uika,
+    Tachyon,
+    Astra,
+    Pine,
+    Midnight,
+}
+
+impl ThemeFamily {
+    pub const ALL: [ThemeFamily; 5] = [
+        ThemeFamily::Uika,
+        ThemeFamily::Tachyon,
+        ThemeFamily::Astra,
+        ThemeFamily::Pine,
+        ThemeFamily::Midnight,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ThemeFamily::Uika => "uika",
+            ThemeFamily::Tachyon => "tachyon",
+            ThemeFamily::Astra => "astra",
+            ThemeFamily::Pine => "pine",
+            ThemeFamily::Midnight => "midnight",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +62,7 @@ pub struct Config {
     pub busy_timeout_ms: u64,
     pub max_results: usize,
     pub theme: ThemeSetting,
+    pub theme_family: ThemeFamily,
     pub autostart: bool,
     /// Keys present in the file that Tachyon does not know.
     pub unknown_keys: Vec<String>,
@@ -39,7 +71,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hotkey: "Alt+Space".to_string(),
+            hotkey: "Ctrl+Alt+Space".to_string(),
             excludes: Vec::new(),
             default_excludes: true,
             show_hidden: false,
@@ -49,6 +81,7 @@ impl Default for Config {
             busy_timeout_ms: 2_000,
             max_results: 50,
             theme: ThemeSetting::System,
+            theme_family: ThemeFamily::Uika,
             autostart: false,
             unknown_keys: Vec::new(),
         }
@@ -56,7 +89,7 @@ impl Default for Config {
 }
 
 /// Every key `docs/settings.md` documents.
-pub const KNOWN_KEYS: [&str; 11] = [
+pub const KNOWN_KEYS: [&str; 12] = [
     "hotkey",
     "excludes",
     "default_excludes",
@@ -67,6 +100,7 @@ pub const KNOWN_KEYS: [&str; 11] = [
     "busy_timeout_ms",
     "max_results",
     "theme",
+    "theme_family",
     "autostart",
 ];
 
@@ -99,6 +133,9 @@ impl Config {
                 "theme" => {
                     cfg.theme = parse_theme(&want_string(key, value)?)?;
                 }
+                "theme_family" => {
+                    cfg.theme_family = parse_family(&want_string(key, value)?)?;
+                }
                 "autostart" => cfg.autostart = want_bool(key, value)?,
                 other => cfg.unknown_keys.push(other.to_string()),
             }
@@ -120,10 +157,23 @@ fn parse_theme(raw: &str) -> Result<ThemeSetting> {
     match raw.to_ascii_lowercase().as_str() {
         "system" => Ok(ThemeSetting::System),
         "dark" => Ok(ThemeSetting::Dark),
+        "light" => Ok(ThemeSetting::Light),
         other => Err(Error::Cli(format!(
-            "invalid config: theme must be system or dark, got {other}"
+            "invalid config: theme must be system, dark or light, got {other}"
         ))),
     }
+}
+
+fn parse_family(raw: &str) -> Result<ThemeFamily> {
+    let lower = raw.to_ascii_lowercase();
+    ThemeFamily::ALL
+        .into_iter()
+        .find(|f| f.name() == lower)
+        .ok_or_else(|| {
+            Error::Cli(format!(
+                "invalid config: theme_family must be uika, tachyon, astra, pine or midnight, got {raw}"
+            ))
+        })
 }
 
 fn want_string(key: &str, v: &Value) -> Result<String> {

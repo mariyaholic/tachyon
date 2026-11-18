@@ -7,7 +7,7 @@ use eframe::egui::{
     Modifiers, Sense, Stroke, TextFormat, Vec2,
 };
 
-use tachyon_core::config::ThemeSetting;
+use tachyon_core::config::{ThemeFamily, ThemeSetting};
 use tachyon_core::query::QueryResultRow;
 use tachyon_core::query_lang;
 
@@ -24,22 +24,26 @@ fn c(rgb: Rgb) -> Color32 {
 
 /// Installs visuals and installed Windows fonts. The first installed canon face wins; Segoe UI
 /// and Meiryo (Japanese) are the fallbacks the theme names.
-pub fn install_style(ctx: &egui::Context, setting: ThemeSetting) {
-    let _kind = theme::resolve_theme(setting, system_uses_light_theme());
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = c(theme::BG_GROUND);
-    v.window_fill = c(theme::BG_PANEL);
-    v.extreme_bg_color = c(theme::BG_INPUT);
-    v.faint_bg_color = c(theme::BG_PANEL);
-    v.override_text_color = Some(c(theme::TEXT));
-    v.selection.bg_fill = c(theme::GOLD).gamma_multiply(0.35);
-    v.selection.stroke = Stroke::new(1.0_f32, c(theme::GOLD));
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, c(theme::LINE));
-    v.widgets.inactive.bg_fill = c(theme::BG_PANEL_2);
-    v.widgets.hovered.bg_fill = c(theme::BG_PANEL_2);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, c(theme::LINE_STRONG));
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, c(theme::GOLD));
-    v.error_fg_color = c(theme::LINING);
+pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSetting) {
+    let t = theme::activate(family, setting, system_uses_light_theme());
+    let mut v = if t.light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    v.panel_fill = c(theme::active().ground);
+    v.window_fill = c(theme::active().panel);
+    v.extreme_bg_color = c(theme::active().input);
+    v.faint_bg_color = c(theme::active().panel);
+    v.override_text_color = Some(c(theme::active().text));
+    v.selection.bg_fill = c(theme::active().accent).gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0_f32, c(theme::active().accent));
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, c(theme::active().line));
+    v.widgets.inactive.bg_fill = c(theme::active().panel_2);
+    v.widgets.hovered.bg_fill = c(theme::active().panel_2);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, c(theme::active().line_strong));
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, c(theme::active().accent));
+    v.error_fg_color = c(theme::active().lining);
     ctx.set_visuals(v);
 
     let mut fonts = FontDefinitions::default();
@@ -251,19 +255,19 @@ pub fn draw(ctx: &egui::Context, ctl: &mut PaletteController, requery: &mut bool
     }
 
     let frame = egui::Frame::new()
-        .fill(c(theme::BG_GROUND))
-        .stroke(Stroke::new(1.0_f32, c(theme::LINE_STRONG)))
+        .fill(c(theme::active().ground))
+        .stroke(Stroke::new(1.0_f32, c(theme::active().line_strong)))
         .inner_margin(12.0);
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
         if let Some(n) = ctl.state.notice.clone() {
-            ui.colored_label(c(theme::LINING), n);
+            ui.colored_label(c(theme::active().lining), n);
         }
         ui.horizontal(|ui| {
             if let Some(s) = &ctl.state.scope {
                 ui.label(
                     egui::RichText::new(format!("in {}", s.label))
-                        .color(c(theme::LAVENDER))
-                        .background_color(c(theme::BG_PANEL_2)),
+                        .color(c(theme::active().secondary))
+                        .background_color(c(theme::active().panel_2)),
                 );
             }
             let id = Id::new("search");
@@ -299,7 +303,7 @@ pub fn draw(ctx: &egui::Context, ctl: &mut PaletteController, requery: &mut bool
             .auto_shrink(false)
             .show(ui, |ui| {
                 if let Some(t) = ctl.state.empty_text() {
-                    ui.colored_label(c(theme::MUTED), t);
+                    ui.colored_label(c(theme::active().muted), t);
                 }
                 for (i, row) in ctl.state.results.iter().enumerate() {
                     let selected = i == ctl.state.selected;
@@ -346,7 +350,7 @@ pub fn draw(ctx: &egui::Context, ctl: &mut PaletteController, requery: &mut bool
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(ctl.state.status_line())
-                    .color(c(theme::MUTED))
+                    .color(c(theme::active().muted))
                     .small(),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -354,7 +358,11 @@ pub fn draw(ctx: &egui::Context, ctl: &mut PaletteController, requery: &mut bool
                 if ctl.state.sizes_partial {
                     count.push_str(" (sizes still loading)");
                 }
-                let r = ui.label(egui::RichText::new(count).color(c(theme::MUTED)).small());
+                let r = ui.label(
+                    egui::RichText::new(count)
+                        .color(c(theme::active().muted))
+                        .small(),
+                );
                 ctx.accesskit_node_builder(r.id, |b| b.set_live(egui::accesskit::Live::Polite));
             });
         });
@@ -393,9 +401,9 @@ fn paint_row(
 ) {
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, 4.0, c(theme::BG_PANEL_2));
+        p.rect_filled(rect, 4.0, c(theme::active().panel_2));
         let bar = egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height()));
-        p.rect_filled(bar, 1.0, c(theme::GOLD));
+        p.rect_filled(bar, 1.0, c(theme::active().accent));
     }
     let left = rect.left() + 12.0;
 
@@ -403,12 +411,12 @@ fn paint_row(
     let mut at = 0;
     let base = TextFormat {
         font_id: FontId::proportional(15.0),
-        color: c(theme::TEXT),
+        color: c(theme::active().text),
         ..Default::default()
     };
     let hit = TextFormat {
-        color: c(theme::GOLD_BRIGHT),
-        underline: Stroke::new(1.0_f32, c(theme::GOLD)),
+        color: c(theme::active().accent_bright),
+        underline: Stroke::new(1.0_f32, c(theme::active().accent)),
         ..base.clone()
     };
     for r in match_spans(&row.name, plan) {
@@ -424,7 +432,11 @@ fn paint_row(
     job.wrap.max_rows = 1;
     job.wrap.max_width = (rect.width() - 190.0).max(60.0);
     let galley = ui.fonts(|f| f.layout_job(job));
-    p.galley(egui::pos2(left, rect.top() + 3.0), galley, c(theme::TEXT));
+    p.galley(
+        egui::pos2(left, rect.top() + 3.0),
+        galley,
+        c(theme::active().text),
+    );
 
     let folder = tachyon_core::access::parent_dir(&row.path);
     let chars = ((rect.width() - 200.0) / 6.5).max(12.0) as usize;
@@ -433,7 +445,7 @@ fn paint_row(
         Align2::LEFT_BOTTOM,
         ellipsize_middle(folder, chars),
         FontId::proportional(11.5),
-        c(theme::MUTED),
+        c(theme::active().muted),
     );
 
     let mut right = rect.right() - 8.0;
@@ -451,16 +463,16 @@ fn paint_row(
         .mtime
         .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
     {
-        put(m.format("%Y-%m-%d").to_string(), theme::MUTED);
+        put(m.format("%Y-%m-%d").to_string(), theme::active().muted);
     }
     if let Some(s) = row.size.filter(|_| row.kind != "dir") {
-        put(crate::human_size(s), theme::MUTED);
+        put(crate::human_size(s), theme::active().muted);
     }
     if tachyon_core::attrs::is_cloud_placeholder(row.attrs) {
-        put("cloud".to_string(), theme::LAVENDER);
+        put("cloud".to_string(), theme::active().secondary);
     }
     if pinned {
-        put("pinned".to_string(), theme::GOLD);
+        put("pinned".to_string(), theme::active().accent);
     }
     let _ = scope::EXPLORER_CLASS;
 }

@@ -8,15 +8,23 @@
 - Next: review; then a state-machine record and debug pass; a Windows run of the compile-checked parts; owner decisions on D1 and D4
 - Files: crates/core (fold, attrs, excludes, config, query_lang, query, rank, access, programs, ui_db, why), crates/idx (volumes, usn_live, initial, stat_pass, supervisor, migrate, service host, walk_subtree), crates/app (actions, shell, scope, text, palette, placement, focus, hotkey, autostart, window/), docs/settings.md, docs/spec-m0.md §7 H2
 - Verify: fmt --check; clippy -D warnings on host and x86_64-pc-windows-gnu; cargo test --workspace (all pass on Linux). Compile-checked only (need a Windows run): live USN reader and `DeviceIoControl` calls, volume discovery, `CancelSynchronousIo` shutdown, service host (`service-run`), SCM state query, `FindFirstFileExW` size pass, root FRN lookup, clipboard copy path/file, `ShellExecuteW` runas, Open with handlers (`SHAssocEnumHandlers`), Explorer scope (`IShellWindows`), drag-out (`SHDoDragDrop`), HKCU Run autostart, `WindowsProbe` access filter, eframe window (hidden start, hotkey thread, second-launch event, placement, focus, AccessKit labels), system theme read
-- Blockers: D1 (palette-owned tachyon-ui.sqlite) and D4 (dark-only until canon light tokens) still await owner confirmation; the two `mklink` tests run only on Windows
+- Blockers: none; D1 confirmed and D4 revised by the owner on 2026-11-18 (see the owner-decisions thread); the two `mklink` tests run only on Windows
 
 ### state-machines-and-debug (open)
 - From→To: claude.review-impl → claude.tower
 - Done: `docs/state-machines.md` (7 machines, gaps with dispositions); R1-R7 confirmed and fixed; extra fixes: Continue resume left state `indexing`, supervisor start reconcile of offline/serial, sizes `partial` and leftover rows at initial load, cursor ahead of the journal, service exit code and lost STOP, hotkey conflict notice, service state refresh, history cursor reset
-- Next: Windows run of the compile-checked parts (R7 show-from-hotkey-thread, service exit code, size-pass stop, Busy retry under real load); decide on the two deferred walk items (G-V8 long walk transaction, G-V9 walk has no stop check)
+- Next: Windows run of the compile-checked parts (R7 show-from-hotkey-thread, service exit code, size-pass stop, Busy retry under real load); G-V8 and G-V9 are fixed (owner-decisions thread)
 - Files: docs/state-machines.md, crates/core (db/mod.rs, query.rs), crates/idx (busy.rs, supervisor.rs, usn_live.rs, initial.rs, stat_pass.rs, service.rs), crates/app (palette.rs, window/)
 - Verify: fmt --check; clippy -D warnings on host and x86_64-pc-windows-gnu; cargo test --workspace (all pass on Linux, 5 consecutive runs)
-- Blockers: none new; D1 and D4 still await the owner
+- Blockers: none
+
+### owner-decisions-2026-11-18 (open)
+- From→To: claude.tower → claude.tower
+- Done: D1 confirmed; D4 revised to five theme families with dark and light faces (uika canon, tachyon from Agnes Tachyon colours, astra and pine from Yozora, midnight from mh-ticker); hotkey default Ctrl+Alt+Space; service stays per machine, per-user form described in spec §10; stale answers return at once, then request a catch-up (`refresh.rs`) and the palette re-queries in place; G-V8 and G-V9 fixed (chunked, stoppable walks with rowid-keyed walk FTS rows); advisory round 5 recorded (N01-N06)
+- Next: Windows run of the theme switch, the system-theme read and the palette re-query; owner call on N05 (exit code 1 already means Io)
+- Files: crates/app/src/theme.rs, crates/app/src/window/{ui,mod}.rs, crates/app/src/palette.rs, crates/app/src/hotkey.rs, crates/core/src/{config,refresh}.rs, crates/idx/src/{walk,supervisor,migrate}.rs, docs/{settings,spec-m0,architecture-baseline,state-machines,feature-backlog}.md
+- Verify: fmt --check; clippy -D warnings on host and x86_64-pc-windows-gnu; cargo test --workspace
+- Blockers: none
 
 ## Verification
 - (runbook pending)

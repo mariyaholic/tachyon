@@ -26,8 +26,8 @@ impl Default for HotkeyBinding {
     fn default() -> Self {
         Self {
             id: 1,
-            label: "Alt+Space".to_string(),
-            modifiers: MOD_ALT | MOD_NOREPEAT,
+            label: "Ctrl+Alt+Space".to_string(),
+            modifiers: MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             vk: VK_SPACE,
         }
     }
@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn default_matches_parse_of_its_label() {
-        assert_eq!(parse("Alt+Space").unwrap(), HotkeyBinding::default());
+        assert_eq!(parse("Ctrl+Alt+Space").unwrap(), HotkeyBinding::default());
     }
 
     #[test]

@@ -10,7 +10,7 @@ not valid TOML stops the command with exit code 2 and names the key.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `hotkey` | string | `"Alt+Space"` | Global hotkey. Modifiers `Ctrl`, `Alt`, `Shift`, `Win`; keys `A`-`Z`, `0`-`9`, `F1`-`F24`, `Space`. At least one modifier. `tachyon hotkey set Ctrl+Alt+Space` rewrites this line. |
+| `hotkey` | string | `"Ctrl+Alt+Space"` | Global hotkey. Modifiers `Ctrl`, `Alt`, `Shift`, `Win`; keys `A`-`Z`, `0`-`9`, `F1`-`F24`, `Space`. At least one modifier. `tachyon hotkey set Ctrl+Shift+K` rewrites this line. |
 | `excludes` | list of strings | `[]` | Glob patterns (`*`, `?`) matched against the entry name and the full path. A match drops the entry and everything below it at index time. |
 | `default_excludes` | bool | `true` | Also drop the shipped list: `$Recycle.Bin`, `System Volume Information`, `\Windows\WinSxS`, `\Windows\Installer`, `node_modules`, `.git`, `\AppData\Local\Temp`. A name matches any path component. An entry starting with `\` matches that run of components anywhere below the volume or walk root. |
 | `show_hidden` | bool | `false` | Show entries with the hidden or system attribute. A query can also say `hidden:yes`. |
@@ -19,7 +19,8 @@ not valid TOML stops the command with exit code 2 and names the key.
 | `follow_links` | bool | `false` | Follow junctions and symbolic links during a walk. A cycle guard stops loops. |
 | `busy_timeout_ms` | integer | `2000` | How long a database call waits for a lock before exit code 6. |
 | `max_results` | integer | `50` | Results per page, 1 to 1000. |
-| `theme` | `"system"` or `"dark"` | `"system"` | `system` reads the Windows app theme but resolves to dark until the canon light tokens exist in `theme.rs`. |
+| `theme` | `"system"`, `"dark"` or `"light"` | `"system"` | Light or dark face. `system` follows the Windows app theme and uses dark when it cannot be read. |
+| `theme_family` | `"uika"`, `"tachyon"`, `"astra"`, `"pine"` or `"midnight"` | `"uika"` | Colour family. `uika` is the canon (Doloris dark, Sumimi light). `tachyon` takes its colours from Agnes Tachyon. `astra` and `pine` come from Yozora (`pine` pairs with Yozora's `ledger` for light), `midnight` from mh-ticker (paired with `paper`). |
 | `autostart` | bool | `false` | Start the palette hidden at login. The palette applies this value to the `HKCU` Run entry when it starts. `tachyon autostart enable` does the same by hand. |
 
 ## Search syntax

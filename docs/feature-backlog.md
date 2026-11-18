@@ -1,4 +1,4 @@
-# Tachyon feature backlog (advisory rounds 1–4)
+# Tachyon feature backlog (advisory rounds 1–5)
 
 Source: four advisory passes on 2026-11-17. Each pass ran without reading the repo, from a brief
 that listed every earlier recommendation and rejection. Pass 4 reported the list as close to
@@ -54,6 +54,19 @@ IDs are stable. `docs/architecture-baseline.md` refers to them.
 | F27 | Match highlighting and middle-ellipsis paths | M0 | |
 | F28 | Cloud placeholder safety (OneDrive/Dropbox attributes) | decide now, build in H2 | `attrs` already carries the bits |
 | F29 | Ctrl+Shift+C copies the file itself (`CF_HDROP`) | later | |
+
+## Round 5
+
+Run on 2026-11-18 with a lighter brief. The adviser judged the list saturated.
+
+| ID | Feature | Horizon | Note |
+|---|---|---|---|
+| N01 | Detect a journal wrap, deletion or id change and rescan | M0 | **code:** already done: `decide_resume` returns `IdChanged` or `Wrapped` and the volume is reloaded |
+| N02 | DB file readable only by the service account, with per-user filtering behind a broker | M1 | Ties to spec question 2: the owner kept the per-machine service with the DB ACL'd to the installing user |
+| N03 | Hard links: index every name and parent of one file reference | M1 | A USN record names one link only |
+| N04 | Accent-insensitive matching | M1 | **code:** largely covered; the trigram tokenizer folds combining marks and `docs/settings.md` says accents are ignored |
+| N05 | CLI exit code 1 for "no matches" | M0 | **code:** conflicts with the existing table, where 1 is `Io`; needs an owner call before any change |
+| N06 | `tachyon check` / `reindex <volume>`: integrity check and a one-volume rebuild | M1 | Today recovery means `tachyon wipe` |
 
 ## Rejected
 

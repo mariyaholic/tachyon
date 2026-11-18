@@ -7,7 +7,7 @@ Owner: Maria. Author: claude.tower. Date: 2026-11-17. Status: build baseline for
 
 These are defaults chosen to unblock work. Each one is reversible, and the owner can overrule it.
 
-- **D1. The palette gets its own ledger.** `sugu.sqlite` keeps exactly one writer (`tachyon-idx`).
+- **D1. The palette gets its own ledger** (confirmed by the owner, 2026-11-18). `sugu.sqlite` keeps exactly one writer (`tachyon-idx`).
   Launch counts, query history and pins (F02, F15) live in `tachyon-ui.sqlite` next to it, and the
   palette process is that file's only writer. Losing it costs ranking memory only; the index is
   untouched. `tachyon wipe` removes both files and says so.
@@ -18,9 +18,11 @@ These are defaults chosen to unblock work. Each one is reversible, and the owner
 - **D3. The window uses egui/eframe**, as the spec names, as a **Windows-only** dependency. Linux
   builds keep the CLI and every pure model; `tachyon` with no arguments returns `Unsupported` (5)
   there.
-- **D4. Light theme waits for canon tokens.** `theme.rs` holds dark tokens only, and the palette
-  paints only from `theme.rs`. F12 ships the system-theme reader and a `theme = system|dark` setting;
-  `system` resolves to dark until canon light tokens are added to `theme.rs`.
+- **D4. Themes (revised by the owner, 2026-11-18).** `theme.rs` holds five colour families, each
+  with a dark and a light face: `uika` (canon Doloris and Sumimi, the default), `tachyon` (colours
+  taken from Agnes Tachyon, colours only), `astra` and `pine` (from Yozora), `midnight` (from
+  mh-ticker). `theme = system|dark|light` picks the face, `theme_family` the family. Every face
+  holds 4.5:1 for text roles on every background, checked by a test.
 - **D5. Settings reload when the palette opens**, by comparing the config file's mtime. No file
   watcher runs while the palette is hidden, which keeps idle CPU at zero.
 
@@ -282,7 +284,7 @@ or share root and the last two components, replacing the middle with `…`.
   item's data object (`SHCreateItemFromParsingName` → `BindToHandler(BHID_DataObject)`).
 - **Accessibility (F23)**: eframe's AccessKit feature; the input is labelled "Search", each row's
   label is "name, folder", and the result count is announced after each query.
-- **Theme (F12, D4)**: `theme = system|dark`, read from
+- **Theme (F12, D4)**: `theme = system|dark|light` and `theme_family`; `system` is read from
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`.
 
 ### 4.5 Hotkey and settings (F17, F24)

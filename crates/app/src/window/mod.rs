@@ -75,7 +75,11 @@ pub fn run(paths: Paths, config: ConfigCache, background: bool) -> Result<()> {
         WINDOW_TITLE,
         options,
         Box::new(move |cc| {
-            ui::install_style(&cc.egui_ctx, config.config.theme);
+            ui::install_style(
+                &cc.egui_ctx,
+                config.config.theme_family,
+                config.config.theme,
+            );
             let hotkey_thread =
                 hotkey_thread::spawn(binding, tx, Arc::clone(&rebind2), cc.egui_ctx.clone());
             let mut ctl = PaletteController::new(paths, config, ProgramEnv::capture());
@@ -170,7 +174,7 @@ impl eframe::App for PaletteApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let c = crate::theme::BG_GROUND;
+        let c = crate::theme::active().ground;
         [
             f32::from(c.0) / 255.0,
             f32::from(c.1) / 255.0,
@@ -185,6 +189,9 @@ impl PaletteApp {
         // The service may have started or stopped since the palette launched.
         self.ctl.service = tachyon_idx::service::query_service_state();
         self.ctl.on_show();
+        // Settings reload on show (D5), and the system theme may have flipped since.
+        let cfg = &self.ctl.config.config;
+        ui::install_style(ctx, cfg.theme_family, cfg.theme);
         self.ctl.set_scope(scope);
         // Settings may have changed the hotkey: tell the hotkey thread to rebind.
         if let Ok(b) = crate::hotkey::parse(&self.ctl.config.config.hotkey) {

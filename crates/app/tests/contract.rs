@@ -662,7 +662,7 @@ fn open_missing_target_is_3() {
 #[test]
 fn hotkey_conflict_is_5_and_names_owner() {
     let mut reg = SimulatedHotkeyRegistrar {
-        taken_by: Some(("Alt+Space".to_string(), "PowerToys Run".to_string())),
+        taken_by: Some(("Ctrl+Alt+Space".to_string(), "PowerToys Run".to_string())),
         registered: Vec::new(),
     };
     let err = reg
