@@ -105,6 +105,33 @@ fn cli_null_output_has_only_paths_terminated_by_nul() {
 }
 
 #[test]
+fn query_with_no_matches_exits_7_and_empty_text_exits_0() {
+    let dir = temp_dir("cli-nomatch");
+    let root = dir.join("tree");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("present.txt"), b"x").unwrap();
+    let home = dir.join("home");
+    assert!(tachyon(&home, &["index", "--walk", root.to_str().unwrap()])
+        .status
+        .success());
+    assert_eq!(tachyon(&home, &["query", "present"]).status.code(), Some(0));
+    for args in [
+        &["query", "zzqqxx"][..],
+        &["query", "zzqqxx", "--json"][..],
+        &["query", "zzqqxx", "-0"][..],
+    ] {
+        let out = tachyon(&home, args);
+        assert_eq!(
+            out.status.code(),
+            Some(7),
+            "no matches is exit 7 (NoMatch): {out:?}"
+        );
+    }
+    assert_eq!(tachyon(&home, &["query", ""]).status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn programs_load_from_the_index_under_roots() {
     use tachyon_core::programs::{load_programs, ProgramRoot};
     let dir = temp_dir("programs");

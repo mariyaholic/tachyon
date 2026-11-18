@@ -65,7 +65,7 @@ Run on 2026-11-18 with a lighter brief. The adviser judged the list saturated.
 | N02 | DB file readable only by the service account, with per-user filtering behind a broker | M1 | Ties to spec question 2: the owner kept the per-machine service with the DB ACL'd to the installing user |
 | N03 | Hard links: index every name and parent of one file reference | M1 | A USN record names one link only |
 | N04 | Accent-insensitive matching | M1 | **code:** largely covered; the trigram tokenizer folds combining marks and `docs/settings.md` says accents are ignored |
-| N05 | CLI exit code 1 for "no matches" | M0 | **code:** conflicts with the existing table, where 1 is `Io`; needs an owner call before any change |
+| N05 | CLI exit code for "no matches" | M0 | **done:** exit 7 `NoMatch` (owner decision 2026-11-18). 1 is `Io`, so the next free code; marked "not an error" in `exit.rs` and spec §4 |
 | N06 | `tachyon check` / `reindex <volume>`: integrity check and a one-volume rebuild | M1 | Today recovery means `tachyon wipe` |
 
 ## Rejected

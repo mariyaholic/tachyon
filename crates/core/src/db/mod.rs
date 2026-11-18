@@ -308,3 +308,96 @@ pub fn map_sqlite_err(err: rusqlite::Error) -> Error {
     }
     Error::Db(err)
 }
+
+/// `tachyon_meta` key that records the FTS rowid form. `key1` means every `tachyon_fts` row has
+/// the rowid [`fts_rowid`] gives, so per-row deletes and lookups use the rowid instead of
+/// scanning the unindexed `volume_id` and `frn` columns. `tachyon-idx` sets it after
+/// `migrate::ensure_fts_keyed`. No schema change (baseline D2).
+pub const FTS_ROWID_FORM_KEY: &str = "fts_rowid_form";
+pub const FTS_ROWID_FORM: &str = "key1";
+
+/// Low bits of a USN FTS rowid: the 48-bit MFT record index of the FRN. The upper 16 bits of an
+/// FRN are the reuse sequence; one live file holds a given index at a time.
+const FRN_INDEX_MASK: i64 = 0xFFFF_FFFF_FFFF;
+
+/// FTS rowid of a row on a USN volume: the volume id in bits 48-62, the MFT index below it.
+/// Always positive for volume ids below 32,768.
+pub fn usn_fts_rowid(volume_id: i64, frn: i64) -> i64 {
+    (volume_id << 48) | (frn & FRN_INDEX_MASK)
+}
+
+/// FTS rowid of a row on a walk volume. Walk ids are positive hashes, so these are negative and
+/// never meet a USN rowid.
+pub fn walk_fts_rowid(frn: i64) -> i64 {
+    -frn
+}
+
+/// The FTS rowid for a row, by the volume's mode (`walk` or `usn`).
+pub fn fts_rowid(walk: bool, volume_id: i64, frn: i64) -> i64 {
+    if walk {
+        walk_fts_rowid(frn)
+    } else {
+        usn_fts_rowid(volume_id, frn)
+    }
+}
+
+/// True once `tachyon_meta` records the keyed rowid form.
+pub fn fts_rows_keyed(conn: &Connection) -> Result<bool> {
+    Ok(get_meta(conn, FTS_ROWID_FORM_KEY)?.as_deref() == Some(FTS_ROWID_FORM))
+}
+
+/// Indexed path of one row. Tries both rowid forms first and falls back to a scan, so it also
+/// works on a database the indexer has not converted yet.
+pub fn fts_path(conn: &Connection, volume_id: i64, frn: i64) -> Result<Option<String>> {
+    let keyed: Option<String> = conn
+        .query_row(
+            "SELECT path FROM tachyon_fts WHERE rowid IN (?1, ?2) AND volume_id = ?3 AND frn = ?4",
+            rusqlite::params![
+                usn_fts_rowid(volume_id, frn),
+                walk_fts_rowid(frn),
+                volume_id,
+                frn
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    if keyed.is_some() || fts_rows_keyed(conn)? {
+        return Ok(keyed);
+    }
+    conn.query_row(
+        "SELECT path FROM tachyon_fts WHERE volume_id = ?1 AND frn = ?2 LIMIT 1",
+        rusqlite::params![volume_id, frn],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+}
+
+/// Replaces the FTS row of a USN-volume entry: a rowid delete and a keyed insert.
+pub fn put_usn_fts(
+    conn: &Connection,
+    volume_id: i64,
+    frn: i64,
+    name: &str,
+    path: &str,
+) -> Result<()> {
+    let rowid = usn_fts_rowid(volume_id, frn);
+    conn.prepare_cached("DELETE FROM tachyon_fts WHERE rowid = ?1")
+        .and_then(|mut s| s.execute([rowid]))
+        .map_err(map_sqlite_err)?;
+    conn.prepare_cached(
+        "INSERT INTO tachyon_fts (rowid, name, path, volume_id, frn) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .and_then(|mut s| s.execute(rusqlite::params![rowid, name, path, volume_id, frn]))
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+/// Deletes the FTS row of a USN-volume entry by rowid.
+pub fn delete_usn_fts(conn: &Connection, volume_id: i64, frn: i64) -> Result<()> {
+    conn.prepare_cached("DELETE FROM tachyon_fts WHERE rowid = ?1")
+        .and_then(|mut s| s.execute([usn_fts_rowid(volume_id, frn)]))
+        .map_err(map_sqlite_err)?;
+    Ok(())
+}

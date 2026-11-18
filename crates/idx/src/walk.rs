@@ -5,7 +5,9 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use tachyon_core::db::{get_meta, map_sqlite_err, set_meta, upsert_volume};
+use tachyon_core::db::{
+    fts_rows_keyed, get_meta, map_sqlite_err, put_usn_fts, set_meta, upsert_volume, walk_fts_rowid,
+};
 use tachyon_core::excludes::Excludes;
 use tachyon_core::exit::{Error, Result};
 use tachyon_core::fold;
@@ -57,12 +59,6 @@ fn keyed_meta_key(volume_id: i64) -> String {
     format!("volume.{volume_id}.walk_fts_keyed")
 }
 
-/// FTS rowid of a walk-volume row. Walk ids are positive, so these rowids are negative and never
-/// meet the positive rowids SQLite assigns to USN volumes.
-fn walk_fts_rowid(frn: i64) -> i64 {
-    -frn
-}
-
 /// [`walk_directory`] with a stop check (G-V9). The walk writes in chunks of at most
 /// [`WALK_CHUNK_ROWS`] rows or [`WALK_CHUNK_TIME`], so other writers wait for one chunk, not the
 /// whole traversal (G-V8). A rebuild keeps the old rows readable until the walk ends and then
@@ -84,7 +80,8 @@ pub fn walk_directory_until(
 
     let mount = root.to_string_lossy().into_owned();
     let volume_id = upsert_volume(conn, &mount, None, "walk", None, Some(1), "indexing")?;
-    let keyed_before = get_meta(conn, &keyed_meta_key(volume_id))?.as_deref() == Some("1");
+    let keyed_before = fts_rows_keyed(conn)?
+        || get_meta(conn, &keyed_meta_key(volume_id))?.as_deref() == Some("1");
 
     let mut chunk = Chunk::begin(conn, stop)?;
     let outcome = walk_rows(
@@ -369,14 +366,23 @@ fn walk_rows(
                 )
                 .map_err(map_sqlite_err)?;
             } else {
+                // An append walk over unconverted rows: the old row can only be found by a scan.
+                // The new row is keyed all the same, so no row ever takes an assigned rowid.
                 c.execute(
                     "DELETE FROM tachyon_fts WHERE volume_id = ?1 AND frn = ?2",
                     params![volume_id, frn],
                 )
                 .map_err(map_sqlite_err)?;
                 c.execute(
-                    "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES (?1, ?2, ?3, ?4)",
-                    params![fold::nfc(&name), path_str, volume_id, frn],
+                    "INSERT INTO tachyon_fts (rowid, name, path, volume_id, frn)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        walk_fts_rowid(frn),
+                        fold::nfc(&name),
+                        path_str,
+                        volume_id,
+                        frn
+                    ],
                 )
                 .map_err(map_sqlite_err)?;
             }
@@ -465,16 +471,7 @@ pub fn walk_subtree(
                 ],
             )
             .map_err(map_sqlite_err)?;
-            tx.execute(
-                "DELETE FROM tachyon_fts WHERE volume_id = ?1 AND frn = ?2",
-                params![volume_id, frn],
-            )
-            .map_err(map_sqlite_err)?;
-            tx.execute(
-                "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES (?1, ?2, ?3, ?4)",
-                params![fold::nfc(&name), child_str, volume_id, frn],
-            )
-            .map_err(map_sqlite_err)?;
+            put_usn_fts(&tx, volume_id, frn, &fold::nfc(&name), &child_str)?;
             inserted += 1;
             if kind == "dir" {
                 queue.push_back((child, frn, depth + 1));
@@ -634,8 +631,15 @@ mod tests {
     fn a_volume_from_before_keying_is_rebuilt_once() {
         let (base, root) = tree("legacy", 3);
         let mut conn = open_writer(&base.join("sugu.sqlite"), 2000).unwrap();
-        // Unkeyed rows, as an append walk or an older build writes them.
+        // Unkeyed rows, as an older build wrote them: assigned positive rowids.
         walk_directory(&mut conn, &root, &WalkOptions::default(), 1).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE old AS SELECT name, path, volume_id, frn FROM tachyon_fts;
+             DELETE FROM tachyon_fts;
+             INSERT INTO tachyon_fts (rowid, name, path, volume_id, frn)
+               SELECT rowid, name, path, volume_id, frn FROM temp.old;",
+        )
+        .unwrap();
         let (_, t, neg) = counts(&conn);
         assert_eq!((t, neg), (4, 0));
         walk_directory(&mut conn, &root, &rebuild(), 2).unwrap();

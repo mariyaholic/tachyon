@@ -208,7 +208,7 @@ see the exposure; `tachyon wipe` deletes the DB and explains what that costs (a 
 
 | Invocation | Behaviour |
 |---|---|
-| `tachyon query TEXT [--limit N] [--kind file\|dir] [--root PATH] [--json]` | ranked results to stdout; `--json` is one array; empty result is exit 0 |
+| `tachyon query TEXT [--limit N] [--kind file\|dir] [--root PATH] [--json]` | ranked results to stdout; `--json` is one array; no matches is exit 7 (empty TEXT is exit 0) |
 | `tachyon open ID` / `tachyon reveal ID` | hand the path to the shell (`ShellExecuteW` / `explorer /select,`); a missing target is exit 3 |
 | `tachyon status [--json]` | modes, volumes, row counts, DB bytes, last USN, staleness, hotkey state |
 | `tachyon index [--volume C] [--walk DIR] [--rebuild] [--once] [--limit N]` | run the indexer in the foreground; `--once` exits after one pass |
@@ -219,13 +219,14 @@ see the exposure; `tachyon wipe` deletes the DB and explains what that costs (a 
 
 | Code | Name | Means |
 |---|---|---|
-| 0 | `Ok` | success, including no results |
+| 0 | `Ok` | success |
 | 1 | `Io` | DB, path or shell failure |
 | 2 | `Cli` | bad arguments, missing `--yes`, unknown volume |
 | 3 | `NotFound` | the selected result no longer exists (index raced the filesystem) |
 | 4 | `Refused` | operation blocked: non-NTFS volume asked for `usn`, exclusion would empty the index |
 | 5 | `Unsupported` | not Windows, service control unavailable, hotkey taken by another app |
 | 6 | `Busy` | another indexer holds the write lock (only one writer, ever) |
+| 7 | `NoMatch` | **not an error.** `tachyon query` ran and found nothing. Only `query` returns it. grep uses 1 for this; 1 is `Io` here, so it takes the next free code (owner decision, 2026-11-18) |
 
 The palette and the indexer are separate processes on purpose: a modal palette that blocks on a
 1M-record scan is the failure mode of every launcher that ships a single binary.

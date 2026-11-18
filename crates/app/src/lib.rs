@@ -304,6 +304,10 @@ fn dispatch(cli: Cli) -> Result<Exit> {
             if resp.stale && tachyon_core::refresh::request(&paths.db) && !json && !null {
                 eprintln!("tachyon: index may be behind; asked the indexer to catch up");
             }
+            // Exit 7 is "no matches", not a failure (see `Exit::NoMatch`).
+            if resp.results.is_empty() {
+                return Ok(Exit::NoMatch);
+            }
             Ok(Exit::Ok)
         }
         Command::Open { target } => {
@@ -356,6 +360,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
         } => {
             let mut conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
             tachyon_idx::migrate::ensure_fts_nfc(&mut conn)?;
+            tachyon_idx::migrate::ensure_fts_keyed(&mut conn)?;
             let mut merged_excludes = cfg.excludes.clone();
             merged_excludes.extend(excludes);
             if let Some(root) = walk {
@@ -566,13 +571,7 @@ fn resolve_target_path(db: &Path, busy_ms: u64, target: &str) -> Result<PathBuf>
         if let (Ok(vol), Ok(frn)) = (vol_str.parse::<i64>(), frn_str.parse::<i64>()) {
             if vol > 0 {
                 let conn = open_readonly(db, busy_ms)?;
-                let path: Option<String> = conn
-                    .query_row(
-                        "SELECT path FROM tachyon_fts WHERE volume_id = ?1 AND frn = ?2 LIMIT 1",
-                        rusqlite::params![vol, frn],
-                        |r| r.get(0),
-                    )
-                    .ok();
+                let path = tachyon_core::db::fts_path(&conn, vol, frn)?;
                 if let Some(p) = path {
                     return Ok(PathBuf::from(p));
                 }

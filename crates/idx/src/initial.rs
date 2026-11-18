@@ -11,7 +11,7 @@
 
 use rusqlite::{params, Connection};
 
-use tachyon_core::db::{map_sqlite_err, record_event, set_meta};
+use tachyon_core::db::{map_sqlite_err, record_event, set_meta, usn_fts_rowid};
 use tachyon_core::excludes::Excludes;
 use tachyon_core::exit::Result;
 use tachyon_core::fold;
@@ -238,19 +238,21 @@ fn flush_fts(
             .prepare_cached("UPDATE tachyon_files SET depth = ?3 WHERE volume_id = ?1 AND frn = ?2")
             .map_err(map_sqlite_err)?;
         let mut del = tx
-            .prepare_cached("DELETE FROM tachyon_fts WHERE volume_id = ?1 AND frn = ?2")
+            .prepare_cached("DELETE FROM tachyon_fts WHERE rowid = ?1")
             .map_err(map_sqlite_err)?;
         let mut ins = tx
             .prepare_cached(
-                "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO tachyon_fts (rowid, name, path, volume_id, frn)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )
             .map_err(map_sqlite_err)?;
         for (frn, name, path, d) in rows.iter() {
             depth
                 .execute(params![vol, frn, d])
                 .map_err(map_sqlite_err)?;
-            del.execute(params![vol, frn]).map_err(map_sqlite_err)?;
-            ins.execute(params![fold::nfc(name), path, vol, frn])
+            let rowid = usn_fts_rowid(vol, *frn);
+            del.execute([rowid]).map_err(map_sqlite_err)?;
+            ins.execute(params![rowid, fold::nfc(name), path, vol, frn])
                 .map_err(map_sqlite_err)?;
         }
     }

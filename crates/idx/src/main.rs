@@ -70,6 +70,7 @@ fn run(cli: IdxCli) -> tachyon_core::exit::Result<()> {
     }
     let mut conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
     tachyon_idx::migrate::ensure_fts_nfc(&mut conn)?;
+    tachyon_idx::migrate::ensure_fts_keyed(&mut conn)?;
 
     match cli.command {
         IdxCommand::Run | IdxCommand::ServiceRun => unreachable!("handled above"),

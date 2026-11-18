@@ -3,7 +3,9 @@
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::BTreeSet;
 
-use tachyon_core::db::{map_sqlite_err, record_event, resolve_frn_path};
+use tachyon_core::db::{
+    delete_usn_fts, map_sqlite_err, put_usn_fts, record_event, resolve_frn_path,
+};
 use tachyon_core::excludes::Excludes;
 use tachyon_core::exit::{Error, Result};
 use tachyon_core::fold;
@@ -246,11 +248,7 @@ fn delete_subtree(tx: &Transaction<'_>, volume_id: i64, frn: i64) -> Result<()> 
         list
     };
     for victim in descendants {
-        tx.execute(
-            "DELETE FROM tachyon_fts WHERE volume_id = ?1 AND frn = ?2",
-            params![volume_id, victim],
-        )
-        .map_err(map_sqlite_err)?;
+        delete_usn_fts(tx, volume_id, victim)?;
         tx.execute(
             "DELETE FROM tachyon_files WHERE volume_id = ?1 AND frn = ?2",
             params![volume_id, victim],
@@ -362,16 +360,7 @@ pub fn apply_usn_batch_with(
             continue;
         }
 
-        tx.execute(
-            "DELETE FROM tachyon_fts WHERE volume_id = ?1 AND frn = ?2",
-            params![volume_id, rec.frn],
-        )
-        .map_err(map_sqlite_err)?;
-        tx.execute(
-            "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES (?1, ?2, ?3, ?4)",
-            params![fold::nfc(&rec.name), full_path, volume_id, rec.frn],
-        )
-        .map_err(map_sqlite_err)?;
+        put_usn_fts(&tx, volume_id, rec.frn, &fold::nfc(&rec.name), &full_path)?;
 
         let renamed = (rec.reason & USN_REASON_RENAME_NEW_NAME) != 0;
         if kind == "dir" && renamed {
@@ -438,16 +427,13 @@ pub fn apply_usn_batch_with(
                 params![volume_id, child_frn, dir_depth + lvl],
             )
             .map_err(map_sqlite_err)?;
-            tx.execute(
-                "DELETE FROM tachyon_fts WHERE volume_id = ?1 AND frn = ?2",
-                params![volume_id, child_frn],
-            )
-            .map_err(map_sqlite_err)?;
-            tx.execute(
-                "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES (?1, ?2, ?3, ?4)",
-                params![fold::nfc(&child_name), new_path, volume_id, child_frn],
-            )
-            .map_err(map_sqlite_err)?;
+            put_usn_fts(
+                &tx,
+                volume_id,
+                child_frn,
+                &fold::nfc(&child_name),
+                &new_path,
+            )?;
         }
     }
 
@@ -543,10 +529,12 @@ mod tests {
         .unwrap()
     }
 
+    /// Reads the FTS row by its keyed rowid only, so every test that checks a path also checks
+    /// that the journal path wrote the rowid `usn_fts_rowid` gives.
     fn fts_path(conn: &Connection, vol: i64, frn: i64) -> Option<String> {
         conn.query_row(
-            "SELECT path FROM tachyon_fts WHERE volume_id=?1 AND frn=?2",
-            params![vol, frn],
+            "SELECT path FROM tachyon_fts WHERE rowid = ?1 AND volume_id = ?2 AND frn = ?3",
+            params![tachyon_core::db::usn_fts_rowid(vol, frn), vol, frn],
             |r| r.get(0),
         )
         .optional()

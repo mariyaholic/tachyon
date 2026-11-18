@@ -1,9 +1,16 @@
-//! Rewrites `tachyon_fts.name` to NFC for databases built before F11 (baseline 2.6). It runs at
-//! indexer start and sets `tachyon_meta` key `fts_name_form` to `nfc1` when done. No schema change.
+//! One-time rewrites of `tachyon_fts` that run at indexer start. No schema change (baseline D2).
+//!
+//! - [`ensure_fts_nfc`]: names to NFC for databases built before F11 (baseline 2.6); sets
+//!   `fts_name_form = nfc1`.
+//! - [`ensure_fts_keyed`]: every row to the rowid `tachyon_core::db::fts_rowid` gives, so per-row
+//!   deletes stop scanning the table; sets `fts_rowid_form = key1`.
 
 use rusqlite::Connection;
 
-use tachyon_core::db::{get_meta, map_sqlite_err, set_meta};
+use tachyon_core::db::{
+    fts_rowid, fts_rows_keyed, get_meta, map_sqlite_err, set_meta, FTS_ROWID_FORM,
+    FTS_ROWID_FORM_KEY,
+};
 use tachyon_core::exit::Result;
 use tachyon_core::fold::{self, FTS_FORM_KEY, FTS_FORM_NFC};
 
@@ -55,6 +62,83 @@ pub fn ensure_fts_nfc(conn: &mut Connection) -> Result<usize> {
     Ok(rewritten)
 }
 
+/// Gives every `tachyon_fts` row its keyed rowid. Rows are read in rowid order in batches; a row
+/// whose rowid is already its key is left alone, and a row whose key is taken by another row
+/// (a duplicate left by the old scan-and-delete code) is dropped. Rows of a volume that no longer
+/// exists are dropped too. Returns the number of rows moved (0 when already converted).
+pub fn ensure_fts_keyed(conn: &mut Connection) -> Result<usize> {
+    if fts_rows_keyed(conn)? {
+        return Ok(0);
+    }
+    let mut moved = 0usize;
+    let mut last_rowid = i64::MIN;
+    loop {
+        let batch: Vec<FtsRow> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.rowid, t.name, t.path, t.volume_id, t.frn, v.mode
+                     FROM tachyon_fts t LEFT JOIN tachyon_volumes v ON v.id = t.volume_id
+                     WHERE t.rowid > ?1 ORDER BY t.rowid LIMIT ?2",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params![last_rowid, BATCH as i64], |r| {
+                    Ok(FtsRow {
+                        rowid: r.get(0)?,
+                        name: r.get(1)?,
+                        path: r.get(2)?,
+                        volume_id: r.get(3)?,
+                        frn: r.get(4)?,
+                        mode: r.get(5)?,
+                    })
+                })
+                .map_err(map_sqlite_err)?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r.map_err(map_sqlite_err)?);
+            }
+            v
+        };
+        let Some(last) = batch.last() else {
+            break;
+        };
+        last_rowid = last.rowid;
+        let tx = conn.transaction().map_err(map_sqlite_err)?;
+        for row in &batch {
+            let Some(mode) = row.mode.as_deref() else {
+                tx.execute("DELETE FROM tachyon_fts WHERE rowid = ?1", [row.rowid])
+                    .map_err(map_sqlite_err)?;
+                continue;
+            };
+            let key = fts_rowid(mode == "walk", row.volume_id, row.frn);
+            if key == row.rowid {
+                continue;
+            }
+            tx.execute("DELETE FROM tachyon_fts WHERE rowid = ?1", [row.rowid])
+                .map_err(map_sqlite_err)?;
+            moved += tx
+                .execute(
+                    "INSERT OR IGNORE INTO tachyon_fts (rowid, name, path, volume_id, frn)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![key, row.name, row.path, row.volume_id, row.frn],
+                )
+                .map_err(map_sqlite_err)?;
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+    }
+    set_meta(conn, FTS_ROWID_FORM_KEY, FTS_ROWID_FORM)?;
+    Ok(moved)
+}
+
+struct FtsRow {
+    rowid: i64,
+    name: String,
+    path: String,
+    volume_id: i64,
+    frn: i64,
+    mode: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +185,59 @@ mod tests {
         assert!(!hits.results.is_empty());
         assert_eq!(
             ensure_fts_nfc(&mut conn).unwrap(),
+            0,
+            "second run is a no-op"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keys_every_row_once_and_drops_duplicates_and_orphans() {
+        let dir = std::env::temp_dir().join(format!("tachyon-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut conn = open_writer(&dir.join("sugu.sqlite"), 2000).unwrap();
+        conn.execute_batch(
+            "INSERT INTO tachyon_volumes (id, mount, mode, state) VALUES (1, 'C:\\', 'usn', 'idle');
+             INSERT INTO tachyon_volumes (id, mount, mode, state) VALUES (2, 'D:\\w', 'walk', 'idle');",
+        )
+        .unwrap();
+        let ins = |c: &Connection, vol: i64, frn: i64, name: &str| {
+            c.execute(
+                "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES (?1, ?1, ?2, ?3)",
+                rusqlite::params![name, vol, frn],
+            )
+            .unwrap();
+        };
+        for i in 0..700 {
+            ins(&conn, 1, 0x0005_0000_0000_0000 | i, "usn_row");
+        }
+        ins(&conn, 2, 123_456, "walk_row");
+        ins(&conn, 1, 0x0005_0000_0000_0000, "duplicate");
+        ins(&conn, 9, 1, "orphan");
+        assert_eq!(ensure_fts_keyed(&mut conn).unwrap(), 701);
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM tachyon_fts"), 701);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM tachyon_fts WHERE rowid = -123456"),
+            1
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM tachyon_fts WHERE rowid >= 281474976710656 AND rowid < 562949953421312"),
+            700,
+            "volume 1 rows sit in its 2^48 band"
+        );
+        assert_eq!(
+            tachyon_core::db::fts_path(&conn, 1, 0x0005_0000_0000_0007).unwrap(),
+            Some("usn_row".to_string())
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM tachyon_fts WHERE tachyon_fts MATCH 'usn_row'"),
+            700,
+            "the trigram index follows the moved rows"
+        );
+        assert_eq!(
+            ensure_fts_keyed(&mut conn).unwrap(),
             0,
             "second run is a no-op"
         );

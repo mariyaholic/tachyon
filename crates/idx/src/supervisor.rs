@@ -333,6 +333,7 @@ pub fn run_with_backoff(
 ) -> Result<()> {
     let mut conn = open_writer(db_path, cfg.busy_timeout_ms)?;
     crate::migrate::ensure_fts_nfc(&mut conn)?;
+    crate::migrate::ensure_fts_keyed(&mut conn)?;
     let mut sup = Supervisor::new(worker);
     // Whatever ends the loop, workers are stopped and joined before `run` returns.
     let outcome = supervise(

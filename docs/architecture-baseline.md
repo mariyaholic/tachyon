@@ -399,3 +399,9 @@ silent, ambiguous or could not be followed as written.
 - **`tachyon-idx run`** in a console has no Ctrl+C handler; the process ends and each batch is an
   atomic transaction. The service path shuts down through the supervisor.
 - **egui/eframe** 0.31 compiled for `x86_64-pc-windows-gnu`, so no newer version was needed.
+- **FTS rowids (2026-11-18).** Every `tachyon_fts` row carries a computed rowid
+  (`tachyon_core::db::fts_rowid`): `(volume_id << 48) | (frn & 0xFFFF_FFFF_FFFF)` on USN volumes,
+  `-frn` on walk volumes. Per-row deletes and path lookups use the rowid, because `volume_id` and
+  `frn` are `UNINDEXED` FTS columns and filtering on them reads the whole table. `tachyon-idx`
+  converts older databases once at start (`migrate::ensure_fts_keyed`, meta
+  `fts_rowid_form = key1`). No schema change (D2).
