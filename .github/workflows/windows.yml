@@ -20,7 +20,6 @@ jobs:
         shell: pwsh
     env:
       CARGO_TERM_COLOR: never
-      UIKA_HOME: ${{ runner.temp }}\uika
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,6 +27,7 @@ jobs:
 
       - name: Toolchain
         run: |
+          "UIKA_HOME=$env:RUNNER_TEMP\uika" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustc -V; cargo -V
 
