@@ -211,7 +211,7 @@ see the exposure; `tachyon wipe` deletes the DB and explains what that costs (a 
 | `tachyon query TEXT [--limit N] [--kind file\|dir] [--root PATH] [--json]` | ranked results to stdout; `--json` is one array; no matches is exit 7 (empty TEXT is exit 0) |
 | `tachyon open ID` / `tachyon reveal ID` | hand the path to the shell (`ShellExecuteW` / `explorer /select,`); a missing target is exit 3 |
 | `tachyon status [--json]` | modes, volumes, row counts, DB bytes, last USN, staleness, hotkey state |
-| `tachyon index [--volume C] [--walk DIR] [--rebuild] [--once] [--limit N]` | run the indexer in the foreground; `--once` exits after one pass |
+| `tachyon index [--volume C] [--walk DIR] [--rebuild] [--once] [--limit N]` | run the indexer in the foreground; `--once` exits after one pass; `--volume` takes `C`, `C:` or `C:\`, and a volume with no change journal is exit 4 |
 | `tachyon service install\|remove\|start\|stop` | Windows only; install/remove the per-machine indexer service |
 | `tachyon wipe [--yes]` | delete the DB; refuses without `--yes` (exit 2) |
 | `tachyon probe [--json]` | probe document (§5.2) |

@@ -444,3 +444,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Normalizes a `--volume` argument to the mount form the rest of the indexer uses: `C`, `c`,
+/// `C:`, `C:\` and `C:/` all become `C:\`. Anything else (a mounted folder) gets a trailing
+/// backslash. The device path for `\\.\C:` needs the colon, so a bare letter must not reach it.
+pub fn normalize_mount(arg: &str) -> String {
+    let t = arg.trim().trim_end_matches(['\\', '/']);
+    let t = t.strip_suffix(':').unwrap_or(t);
+    let mut chars = t.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if c.is_ascii_alphabetic() {
+            return format!("{}:\\", c.to_ascii_uppercase());
+        }
+    }
+    format!("{}\\", arg.trim().trim_end_matches(['\\', '/']))
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::normalize_mount;
+
+    #[test]
+    fn every_drive_spelling_becomes_letter_colon_backslash() {
+        for a in ["C", "c", "C:", "c:", "C:\\", "C:/", " C: "] {
+            assert_eq!(normalize_mount(a), "C:\\", "{a:?}");
+        }
+        assert_eq!(normalize_mount(r"D:\mnt\data"), r"D:\mnt\data\");
+        assert_eq!(normalize_mount(r"D:\mnt\data\"), r"D:\mnt\data\");
+    }
+}

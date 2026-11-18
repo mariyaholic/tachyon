@@ -459,6 +459,12 @@ pub mod win {
             "query USN journal",
         ) {
             Ok(n) => parse_journal_data(&out[..n as usize]),
+            // ERROR_INVALID_FUNCTION (FAT, exFAT, network shares) and ERROR_NOT_SUPPORTED: this
+            // volume has no change journal. That is a refusal (exit 4, use walk mode), not an
+            // I/O failure.
+            Err(code @ (1 | 50)) => Err(Error::Refused(format!(
+                "this volume has no USN change journal (os error {code}); index it with --walk"
+            ))),
             Err(code) => Err(Error::Io {
                 context: "FSCTL_QUERY_USN_JOURNAL",
                 source: std::io::Error::from_raw_os_error(code as i32),
@@ -716,11 +722,7 @@ pub fn index_volume_once(
     cfg: &tachyon_core::config::Config,
     mount: &str,
 ) -> Result<()> {
-    let mount = if mount.ends_with(['\\', '/']) {
-        mount.to_string()
-    } else {
-        format!("{mount}\\")
-    };
+    let mount = crate::volumes::normalize_mount(mount);
     let serial = crate::volumes::discover()
         .into_iter()
         .find(|d| d.mount.eq_ignore_ascii_case(&mount))

@@ -1,7 +1,8 @@
 //! One-time rewrites of `tachyon_fts` that run at indexer start. No schema change (baseline D2).
 //!
-//! - [`ensure_fts_nfc`]: names to NFC for databases built before F11 (baseline 2.6); sets
-//!   `fts_name_form = nfc1`.
+//! - [`ensure_fts_names`]: every name to `fold::fts_name` (NFC, lowercase, no accents), so a
+//!   search for `cafe` finds `Café`; sets `fts_name_form = search2`. It also covers databases
+//!   from before F11, whose names were not NFC.
 //! - [`ensure_fts_keyed`]: every row to the rowid `tachyon_core::db::fts_rowid` gives, so per-row
 //!   deletes stop scanning the table; sets `fts_rowid_form = key1`.
 
@@ -12,13 +13,13 @@ use tachyon_core::db::{
     FTS_ROWID_FORM_KEY,
 };
 use tachyon_core::exit::Result;
-use tachyon_core::fold::{self, FTS_FORM_KEY, FTS_FORM_NFC};
+use tachyon_core::fold::{self, FTS_FORM_KEY, FTS_FORM_SEARCH};
 
 pub const BATCH: usize = 512;
 
-/// Returns the number of names rewritten (0 when the form key already says `nfc1`).
-pub fn ensure_fts_nfc(conn: &mut Connection) -> Result<usize> {
-    if get_meta(conn, FTS_FORM_KEY)?.as_deref() == Some(FTS_FORM_NFC) {
+/// Returns the number of names rewritten (0 when the form key already says `search2`).
+pub fn ensure_fts_names(conn: &mut Connection) -> Result<usize> {
+    if get_meta(conn, FTS_FORM_KEY)?.as_deref() == Some(FTS_FORM_SEARCH) {
         return Ok(0);
     }
     let mut rewritten = 0usize;
@@ -46,7 +47,7 @@ pub fn ensure_fts_nfc(conn: &mut Connection) -> Result<usize> {
         last_rowid = last;
         let tx = conn.transaction().map_err(map_sqlite_err)?;
         for (rowid, name) in &batch {
-            let fixed = fold::nfc(name);
+            let fixed = fold::fts_name(name);
             if fixed != *name {
                 tx.execute(
                     "UPDATE tachyon_fts SET name = ?2 WHERE rowid = ?1",
@@ -58,7 +59,7 @@ pub fn ensure_fts_nfc(conn: &mut Connection) -> Result<usize> {
         }
         tx.commit().map_err(map_sqlite_err)?;
     }
-    set_meta(conn, FTS_FORM_KEY, FTS_FORM_NFC)?;
+    set_meta(conn, FTS_FORM_KEY, FTS_FORM_SEARCH)?;
     Ok(rewritten)
 }
 
@@ -146,7 +147,7 @@ mod tests {
     use tachyon_core::query::{query_index, QueryFilter};
 
     #[test]
-    fn rewrites_nfd_names_once() {
+    fn rewrites_names_to_the_search_form_once() {
         let dir = std::env::temp_dir().join(format!("tachyon-mig-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -176,15 +177,17 @@ mod tests {
                 .unwrap()
                 .map(|r| r.unwrap())
                 .collect();
-            names.iter().filter(|n| **n == fold::nfc(n)).count()
+            names.iter().filter(|n| **n == fold::fts_name(n)).count()
         };
         assert_eq!(nfc_rows(&conn), 0);
-        assert_eq!(ensure_fts_nfc(&mut conn).unwrap(), 600);
+        assert_eq!(ensure_fts_names(&mut conn).unwrap(), 600);
         assert_eq!(nfc_rows(&conn), 600);
         let hits = query_index(&conn, "café_5", &QueryFilter::default()).unwrap();
         assert!(!hits.results.is_empty());
+        let plain = query_index(&conn, "cafe_5", &QueryFilter::default()).unwrap();
+        assert!(!plain.results.is_empty(), "no accent typed, still found");
         assert_eq!(
-            ensure_fts_nfc(&mut conn).unwrap(),
+            ensure_fts_names(&mut conn).unwrap(),
             0,
             "second run is a no-op"
         );

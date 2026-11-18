@@ -203,7 +203,7 @@ pub fn query_with(
     let mut cands: Vec<Cand> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for row in fetched.rows {
-        let name_key = fold::key(&row.name);
+        let name_key = fold::search_key(&row.name);
         let path_key = fold::key(&row.path);
         if !row_matches(&plan, &row, &name_key, &path_key, show_hidden) {
             continue;
@@ -220,7 +220,7 @@ pub fn query_with(
 
     if plan.has_name_terms() && plan.is_name_only() {
         for row in std::mem::take(&mut ctx.extras) {
-            let name_key = fold::key(&row.name);
+            let name_key = fold::search_key(&row.name);
             let path_key = fold::key(&row.path);
             if seen.contains(&path_key) {
                 continue;
@@ -397,7 +397,7 @@ fn row_matches(
         return false;
     }
     if !plan.path_frags.is_empty() {
-        let p = path_key.replace('/', "\\");
+        let p = fold::search_key(path_key).replace('/', "\\");
         if !plan.path_frags.iter().all(|f| p.contains(f.as_str())) {
             return false;
         }
@@ -506,7 +506,7 @@ fn sql_filters(plan: &QueryPlan, show_hidden: bool, offline: &[i64]) -> Where {
         let likes = plan
             .exts
             .iter()
-            .map(|_| "tachyon_fold(f.name) LIKE ? ESCAPE '\\'")
+            .map(|_| "tachyon_match(f.name) LIKE ? ESCAPE '\\'")
             .collect::<Vec<_>>()
             .join(" OR ");
         w.conds.push(format!("f.kind <> 'dir' AND ({likes})"));
@@ -574,7 +574,7 @@ fn fetch_candidates(
                 "SELECT f.volume_id, f.frn, f.name, fts.path, f.kind, f.size, f.mtime, f.attrs
                  FROM tachyon_fts fts
                  JOIN tachyon_files f ON f.volume_id = fts.volume_id AND f.frn = fts.frn
-                 WHERE tachyon_fts MATCH ? AND substr(tachyon_fold(f.name), 1, ?) = ?{extra}
+                 WHERE tachyon_fts MATCH ? AND substr(tachyon_match(f.name), 1, ?) = ?{extra}
                  ORDER BY length(f.name) LIMIT ?"
             );
             let first = run_rows(conn, &sql, args, None, budget, volumes)?;
@@ -591,7 +591,7 @@ fn fetch_candidates(
         }
         // The trigram tokenizer keeps every character, so an empty match for an ASCII term is a
         // true miss and a typo must not cost a table scan. Case and normalization folding differ
-        // between the tokenizer and `tachyon_fold` only outside ASCII, so only there can a row
+        // between the tokenizer and `tachyon_match` only outside ASCII, so only there can a row
         // match one and not the other: scan instead.
         let mut args = vec![Value::Text(term.to_string())];
         args.extend(w.args.iter().cloned());
@@ -604,7 +604,7 @@ fn fetch_candidates(
         let sql = format!(
             "SELECT f.volume_id, f.frn, f.parent_frn, f.name, f.kind, f.size, f.mtime, f.attrs
              FROM tachyon_files f
-             WHERE instr(tachyon_fold(f.name), ?) > 0{extra} LIMIT ?"
+             WHERE instr(tachyon_match(f.name), ?) > 0{extra} LIMIT ?"
         );
         return run_rows(conn, &sql, args, Some(()), budget, volumes);
     }
@@ -614,7 +614,7 @@ fn fetch_candidates(
     let mut order = "";
     if let Some(term) = plan.longest_term() {
         let n = term.chars().count() as i64;
-        conds.insert(0, "substr(tachyon_fold(f.name), 1, ?) = ?".into());
+        conds.insert(0, "substr(tachyon_match(f.name), 1, ?) = ?".into());
         args.push(Value::Integer(n));
         args.push(Value::Text(term.to_string()));
     } else {
@@ -773,7 +773,7 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO tachyon_fts (name, path, volume_id, frn) VALUES (?1,?2,?3,?4)",
-            params![crate::fold::nfc(s.name), path, vol, frn],
+            params![crate::fold::fts_name(s.name), path, vol, frn],
         )
         .unwrap();
     }
@@ -1270,7 +1270,11 @@ mod tests {
         let (dir, conn) = db("fallback");
         let vol = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
         // Rows present in tachyon_files but missing from FTS: only a scan can find them.
-        for (frn, name) in [(30, "lonely_file.txt"), (31, "Ångström notes.txt")] {
+        for (frn, name) in [
+            (30, "lonely_file.txt"),
+            (31, "Ångström notes.txt"),
+            (32, "Straße notes.txt"),
+        ] {
             conn.execute(
                 "INSERT INTO tachyon_files VALUES (?1,?2,5,?3,1,'file',1,1,0)",
                 params![vol, frn, name],
@@ -1282,9 +1286,16 @@ mod tests {
         let r = query_index(&c, "lonely_file", &QueryFilter::default()).unwrap();
         assert!(r.results.is_empty(), "an ASCII miss must not scan");
         assert_eq!(r.total_hint, Some(0));
-        // Non-ASCII term: tokenizer and tachyon_fold can disagree, so the scan runs.
+        // An accented term folds to ASCII (`angstrom`), so it follows the ASCII rule too.
         let r = query_index(&c, "ångström", &QueryFilter::default()).unwrap();
-        assert_eq!(names(&r), vec!["Ångström notes.txt"]);
+        assert!(
+            r.results.is_empty(),
+            "a term that folds to ASCII must not scan"
+        );
+        // A term that stays non-ASCII after folding: tokenizer and tachyon_match can disagree,
+        // so the scan runs.
+        let r = query_index(&c, "straße", &QueryFilter::default()).unwrap();
+        assert_eq!(names(&r), vec!["Straße notes.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

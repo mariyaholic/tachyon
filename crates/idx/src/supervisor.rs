@@ -332,7 +332,7 @@ pub fn run_with_backoff(
     backoff: &[Duration],
 ) -> Result<()> {
     let mut conn = open_writer(db_path, cfg.busy_timeout_ms)?;
-    crate::migrate::ensure_fts_nfc(&mut conn)?;
+    crate::migrate::ensure_fts_names(&mut conn)?;
     crate::migrate::ensure_fts_keyed(&mut conn)?;
     let mut sup = Supervisor::new(worker);
     // Whatever ends the loop, workers are stopped and joined before `run` returns.
@@ -676,7 +676,9 @@ mod tests {
             Err(Error::Busy("scripted".into()))
         });
         let p: Arc<dyn Platform> = Arc::new(Fake {
-            mask: AtomicU32::new(0),
+            // Every drive letter present: on Windows the temp root sits on a drive, and a
+            // worker on an absent drive is never restarted.
+            mask: AtomicU32::new((1 << 26) - 1),
             drives: Mutex::new(Vec::new()),
         });
         let s = StopSignal::new();

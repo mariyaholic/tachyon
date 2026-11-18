@@ -359,7 +359,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
             excludes,
         } => {
             let mut conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
-            tachyon_idx::migrate::ensure_fts_nfc(&mut conn)?;
+            tachyon_idx::migrate::ensure_fts_names(&mut conn)?;
             tachyon_idx::migrate::ensure_fts_keyed(&mut conn)?;
             let mut merged_excludes = cfg.excludes.clone();
             merged_excludes.extend(excludes);
@@ -379,6 +379,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                 println!("indexed {} entries (mode=walk)", report.inserted);
                 Ok(Exit::Ok)
             } else if let Some(vol) = volume {
+                let vol = tachyon_idx::volumes::normalize_mount(&vol);
                 if !cfg!(windows) {
                     return Err(Error::Unsupported(
                         "USN journal indexing requires Windows".to_string(),
@@ -411,7 +412,9 @@ fn dispatch(cli: Cli) -> Result<Exit> {
             #[cfg(windows)]
             {
                 use tachyon_idx::service::apply_service_action;
-                let mut mgr = tachyon_idx::service::WindowsScmManager;
+                let mut mgr = tachyon_idx::service::WindowsScmManager {
+                    home: Some(paths.home.clone()),
+                };
                 let conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
                 // The service host is `tachyon-idx.exe`, installed next to this binary.
                 let exe = std::env::current_exe()

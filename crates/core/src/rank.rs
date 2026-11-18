@@ -9,7 +9,7 @@
 //! 4. frecency, higher first
 //! 5. `cmp_hits`: tier, shorter path, newer `mtime`, `dir` before `file`, `(volume_id, frn)`
 //!
-//! Names fold with `fold::key` (NFC, Unicode lowercase). Acronym and Subsequence are computed
+//! Names fold with `fold::search_key` (NFC, Unicode lowercase, accents removed). Acronym and Subsequence are computed
 //! only for candidates the caller already holds (programs, ledger entries, fetched rows). The
 //! trigram index cannot find them across the whole index.
 
@@ -53,11 +53,11 @@ pub struct SearchHit {
 
 /// Substring tiers only: `Exact`, `Prefix`, `WordStart`, `Substring`.
 pub fn score_name(name: &str, query: &str) -> Option<MatchTier> {
-    let q = fold::key(query.trim());
+    let q = fold::search_key(query.trim());
     if q.is_empty() {
         return None;
     }
-    score_folded(&fold::key(name), &q)
+    score_folded(&fold::search_key(name), &q)
 }
 
 pub fn score_folded(n: &str, q: &str) -> Option<MatchTier> {
@@ -85,7 +85,7 @@ pub fn score_fuzzy(name: &str, query: &str) -> Option<MatchTier> {
     if let Some(t) = score_name(name, query) {
         return Some(t);
     }
-    let q: Vec<char> = fold::key(query.trim())
+    let q: Vec<char> = fold::search_key(query.trim())
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
@@ -95,7 +95,7 @@ pub fn score_fuzzy(name: &str, query: &str) -> Option<MatchTier> {
     if is_acronym(name, &q) {
         return Some(MatchTier::Acronym);
     }
-    if is_subsequence(&fold::key(name), &q) {
+    if is_subsequence(&fold::search_key(name), &q) {
         return Some(MatchTier::Subsequence);
     }
     None
@@ -117,7 +117,7 @@ pub fn word_initials(name: &str) -> Vec<char> {
             }
         };
         if starts {
-            out.extend(c.to_lowercase());
+            out.extend(fold::search_key(c.encode_utf8(&mut [0; 4])).chars());
         }
         prev = Some(c);
     }

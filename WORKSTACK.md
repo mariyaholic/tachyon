@@ -21,10 +21,14 @@
 ### owner-decisions-2026-11-18 (open)
 - From→To: claude.tower → claude.tower
 - Done: D1 confirmed; D4 revised to five theme families with dark and light faces (uika canon, tachyon from Agnes Tachyon colours, astra and pine from Yozora, midnight from mh-ticker); hotkey default Ctrl+Alt+Space; service stays per machine, per-user form described in spec §10; stale answers return at once, then request a catch-up (`refresh.rs`) and the palette re-queries in place; G-V8 and G-V9 fixed (chunked, stoppable walks with rowid-keyed walk FTS rows); advisory round 5 recorded (N01-N06); N05 done as exit 7 `NoMatch` (not an error); every FTS row keyed by rowid, so journal deletes and renames no longer scan the table, and older databases convert once at indexer start
-- Next: Windows run of the theme switch, the system-theme read, the palette re-query and the FTS rowid conversion on a real drive (time it)
+- Next: a real Windows run (see Verification: journal, LocalSystem service, hotkey, memory budget); Wine run done 2026-11-18 and fixed: service data folder (`--home`), `--volume C` device path, journal-less volume exit 4, accent-insensitive search, egui theme pin, empty-state wording
 - Files: crates/app/src/theme.rs, crates/app/src/window/{ui,mod}.rs, crates/app/src/palette.rs, crates/app/src/hotkey.rs, crates/core/src/{config,refresh}.rs, crates/idx/src/{walk,supervisor,migrate}.rs, docs/{settings,spec-m0,architecture-baseline,state-machines,feature-backlog}.md
 - Verify: fmt --check; clippy -D warnings on host and x86_64-pc-windows-gnu; cargo test --workspace
 - Blockers: none
 
 ## Verification
-- (runbook pending)
+- Linux gate: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; the same with `--target x86_64-pc-windows-gnu`; `cargo test --workspace`
+- Windows binaries under Wine: `scripts/wine-check.sh` (needs wine64, mingw, the gnu target). Expected: everything passes except the two junction tests (Wine's `mklink /J` creates nothing)
+- Wine smoke run 2026-11-18, release `.exe` files: walk index, query, Unicode and accent-insensitive search, exit 7/0, `why`, `--volume C` reaching the journal call (Wine has none: exit 4), service install/start/stop/remove with `--home` in the registered command line and the service writing the user's `sugu.sqlite`, the palette window (search, highlight, Esc hides, a second launch shows it, uika and tachyon faces in dark and light, settings reload on show)
+- Still needs real Windows: the USN journal (initial load, live create/rename/delete, rowid conversion timing on a real index), LocalSystem service paths, junction tests, `Ctrl+Alt+Space` delivery (Wine under Xvfb did not deliver `WM_HOTKEY` from xdotool; a second launch shows the window through the same path), the 30 MB palette budget (Wine's RSS includes Wine itself)
+- GitHub Actions `windows` workflow (`.github/workflows/windows.yml`) runs all of the above on windows-latest once Actions billing allows a runner

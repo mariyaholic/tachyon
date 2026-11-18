@@ -252,7 +252,7 @@ fn flush_fts(
                 .map_err(map_sqlite_err)?;
             let rowid = usn_fts_rowid(vol, *frn);
             del.execute([rowid]).map_err(map_sqlite_err)?;
-            ins.execute(params![rowid, fold::nfc(name), path, vol, frn])
+            ins.execute(params![rowid, fold::fts_name(name), path, vol, frn])
                 .map_err(map_sqlite_err)?;
         }
     }
@@ -387,7 +387,10 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(fts_name, "Café.txt");
+        assert_eq!(
+            fts_name, "cafe.txt",
+            "FTS holds the search form (fold::fts_name)"
+        );
         let metafile: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM tachyon_files WHERE frn IN (3, 5)",

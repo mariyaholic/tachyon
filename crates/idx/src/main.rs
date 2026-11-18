@@ -41,7 +41,12 @@ enum IdxCommand {
     /// roots in walk mode, with drive arrival and removal handling
     Run,
     /// Service entry point; started by the service control manager (`tachyon service install`)
-    ServiceRun,
+    ServiceRun {
+        /// Data folder of the user who installed the service (`tachyon service install` sets
+        /// it). Without it the service would resolve its own profile's folder.
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -58,22 +63,25 @@ fn main() {
 
 fn run(cli: IdxCli) -> tachyon_core::exit::Result<()> {
     let env = PathEnvironment::capture();
-    let paths = Paths::resolve(&env)?;
+    let paths = match &cli.command {
+        IdxCommand::ServiceRun { home: Some(h) } => Paths::from_home(h.clone()),
+        _ => Paths::resolve(&env)?,
+    };
     paths.ensure_dirs()?;
     let cfg = Config::load(&paths.config)?;
     cfg.report_unknown(&mut std::collections::BTreeSet::new());
-    if let IdxCommand::ServiceRun = cli.command {
+    if let IdxCommand::ServiceRun { .. } = cli.command {
         return service_run(&paths.db, &cfg);
     }
     if let IdxCommand::Run = cli.command {
         return run_foreground(&paths.db, &cfg);
     }
     let mut conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
-    tachyon_idx::migrate::ensure_fts_nfc(&mut conn)?;
+    tachyon_idx::migrate::ensure_fts_names(&mut conn)?;
     tachyon_idx::migrate::ensure_fts_keyed(&mut conn)?;
 
     match cli.command {
-        IdxCommand::Run | IdxCommand::ServiceRun => unreachable!("handled above"),
+        IdxCommand::Run | IdxCommand::ServiceRun { .. } => unreachable!("handled above"),
         IdxCommand::Index {
             volume,
             walk,
@@ -107,6 +115,7 @@ fn run(cli: IdxCli) -> tachyon_core::exit::Result<()> {
                 );
                 Ok(())
             } else if let Some(vol) = volume {
+                let vol = tachyon_idx::volumes::normalize_mount(&vol);
                 if !cfg!(windows) {
                     return Err(Error::Unsupported(
                         "USN journal indexing requires Windows".to_string(),

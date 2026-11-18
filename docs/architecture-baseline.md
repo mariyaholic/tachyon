@@ -405,3 +405,21 @@ silent, ambiguous or could not be followed as written.
   `frn` are `UNINDEXED` FTS columns and filtering on them reads the whole table. `tachyon-idx`
   converts older databases once at start (`migrate::ensure_fts_keyed`, meta
   `fts_rowid_form = key1`). No schema change (D2).
+- **Search form vs identity form (2026-11-18).** `fold::key` (NFC, lowercase) stays the identity
+  key for paths, pins, launch counts and the size pass. `fold::search_key` also drops accents and
+  is used only for matching: query terms, `tachyon_fts.name` (`fold::fts_name`), the
+  `tachyon_match` SQL function, ranking and highlighting. `migrate::ensure_fts_names` rewrites
+  older FTS names once (`fts_name_form = search2`). Display names still come from
+  `tachyon_files.name`, exactly as on disk.
+- **Service data folder (2026-11-18).** A service inherits neither `UIKA_HOME` nor the installing
+  user's `LOCALAPPDATA`, so `tachyon service install` registers
+  `tachyon-idx.exe service-run --home "<installing user's data folder>"`. Before this the service
+  wrote a separate `sugu.sqlite` that the palette never read (seen under Wine).
+- **`--volume` spelling (2026-11-18).** `C`, `c`, `C:` and `C:\` all normalize to `C:\`
+  (`volumes::normalize_mount`). A bare letter used to open the device `\\.\C`, which does not
+  exist. A volume without a change journal (FAT, exFAT, network) is exit 4 with a hint to use
+  `--walk`, not exit 1.
+- **egui theme pin (2026-11-18).** egui follows the OS theme between its own dark and light
+  styles. `install_style` pins egui to the resolved face and styles that face, so a light OS no
+  longer swaps in egui's unstyled light style.
+

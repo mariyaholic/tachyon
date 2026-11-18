@@ -48,7 +48,7 @@ fn walk_drops_default_excluded_subtrees() {
 }
 
 #[test]
-fn nfd_file_name_is_found_by_nfc_query_and_stored_nfc_in_fts() {
+fn nfd_file_name_is_found_with_or_without_accents_and_shown_as_named() {
     let dir = temp_dir("nfc");
     let root = dir.join("tree");
     std::fs::create_dir_all(&root).unwrap();
@@ -56,12 +56,18 @@ fn nfd_file_name_is_found_by_nfc_query_and_stored_nfc_in_fts() {
     let mut conn = open_writer(&dir.join("sugu.sqlite"), 2000).unwrap();
     walk_directory(&mut conn, &root, &WalkOptions::default(), 1).unwrap();
     let ro = open_readonly(&dir.join("sugu.sqlite"), 2000).unwrap();
-    let resp = query_index(&ro, "CAFÉ_menu", &QueryFilter::default()).unwrap();
-    assert_eq!(resp.results.len(), 1);
+    for q in ["CAFÉ_menu", "cafe_menu", "Cafe\u{301}_MENU"] {
+        let resp = query_index(&ro, q, &QueryFilter::default()).unwrap();
+        assert_eq!(resp.results.len(), 1, "{q:?}");
+        assert_eq!(
+            resp.results[0].name, "Cafe\u{301}_menu.txt",
+            "display shows the name as it is on disk"
+        );
+    }
     let stored: String = ro
         .query_row("SELECT name FROM tachyon_fts", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(stored, "Café_menu.txt");
+    assert_eq!(stored, "cafe_menu.txt", "FTS holds the search form");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

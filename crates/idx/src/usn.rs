@@ -360,7 +360,13 @@ pub fn apply_usn_batch_with(
             continue;
         }
 
-        put_usn_fts(&tx, volume_id, rec.frn, &fold::nfc(&rec.name), &full_path)?;
+        put_usn_fts(
+            &tx,
+            volume_id,
+            rec.frn,
+            &fold::fts_name(&rec.name),
+            &full_path,
+        )?;
 
         let renamed = (rec.reason & USN_REASON_RENAME_NEW_NAME) != 0;
         if kind == "dir" && renamed {
@@ -431,7 +437,7 @@ pub fn apply_usn_batch_with(
                 &tx,
                 volume_id,
                 child_frn,
-                &fold::nfc(&child_name),
+                &fold::fts_name(&child_name),
                 &new_path,
             )?;
         }
@@ -644,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn data_changes_queue_size_refresh_and_names_are_nfc() {
+    fn data_changes_queue_size_refresh_and_fts_names_are_the_search_form() {
         let (dir, mut conn, vol) = setup("sizes");
         let batch = [rec(10, 5, USN_REASON_FILE_CREATE, 0, "Cafe\u{301}.txt")];
         let out = apply_usn_batch(&mut conn, vol, r"C:\", Some(5), &batch, 10, 1).unwrap();
@@ -652,7 +658,10 @@ mod tests {
         let fts_name: String = conn
             .query_row("SELECT name FROM tachyon_fts", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(fts_name, "Café.txt");
+        assert_eq!(
+            fts_name, "cafe.txt",
+            "FTS holds the search form (fold::fts_name)"
+        );
         let file_name: String = conn
             .query_row("SELECT name FROM tachyon_files", [], |r| r.get(0))
             .unwrap();

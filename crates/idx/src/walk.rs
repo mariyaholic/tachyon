@@ -362,7 +362,7 @@ fn walk_rows(
                 c.execute(
                     "INSERT INTO tachyon_fts (rowid, name, path, volume_id, frn)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![rowid, fold::nfc(&name), path_str, volume_id, frn],
+                    params![rowid, fold::fts_name(&name), path_str, volume_id, frn],
                 )
                 .map_err(map_sqlite_err)?;
             } else {
@@ -378,7 +378,7 @@ fn walk_rows(
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
                         walk_fts_rowid(frn),
-                        fold::nfc(&name),
+                        fold::fts_name(&name),
                         path_str,
                         volume_id,
                         frn
@@ -471,7 +471,7 @@ pub fn walk_subtree(
                 ],
             )
             .map_err(map_sqlite_err)?;
-            put_usn_fts(&tx, volume_id, frn, &fold::nfc(&name), &child_str)?;
+            put_usn_fts(&tx, volume_id, frn, &fold::fts_name(&name), &child_str)?;
             inserted += 1;
             if kind == "dir" {
                 queue.push_back((child, frn, depth + 1));

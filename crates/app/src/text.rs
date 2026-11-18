@@ -24,7 +24,7 @@ fn clusters(name: &str) -> Vec<Cluster> {
         if is_combining_mark(c) && !out.is_empty() {
             let last = out.last_mut().expect("non-empty");
             last.end = i + c.len_utf8();
-            last.folded = fold::key(&name[last.start..last.end]);
+            last.folded = fold::search_key(&name[last.start..last.end]);
             continue;
         }
         let word_start = match prev_base {
@@ -39,7 +39,7 @@ fn clusters(name: &str) -> Vec<Cluster> {
         out.push(Cluster {
             start: i,
             end: i + c.len_utf8(),
-            folded: fold::key(&name[i..i + c.len_utf8()]),
+            folded: fold::search_key(&name[i..i + c.len_utf8()]),
             word_start,
         });
         prev_base = Some(c);

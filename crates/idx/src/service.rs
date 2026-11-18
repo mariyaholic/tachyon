@@ -75,8 +75,18 @@ pub fn query_service_state() -> ServiceState {
 }
 
 /// Command line the service control manager launches: the quoted exe, then `service-run`.
-pub fn service_command_line(bin_path: &str) -> String {
-    format!("\"{bin_path}\" service-run")
+/// The service's command line. `home` is the installing user's data folder: a service does not
+/// inherit that user's `UIKA_HOME` or `LOCALAPPDATA` (as LocalSystem it would resolve to
+/// `C:\Windows\System32\config\systemprofile\...`), so without it the service writes a
+/// `sugu.sqlite` the palette never reads.
+pub fn service_command_line(bin_path: &str, home: Option<&std::path::Path>) -> String {
+    match home {
+        Some(h) => format!(
+            "\"{bin_path}\" service-run --home \"{}\"",
+            h.display().to_string().trim_end_matches('\\')
+        ),
+        None => format!("\"{bin_path}\" service-run"),
+    }
 }
 
 /// Abstracts service manager commands for clean unit testing and Windows `sc.exe` delegation.
@@ -172,8 +182,11 @@ pub fn load_resumed_cursor(conn: &Connection, volume_id: i64) -> Result<i64> {
     Ok(from_vol.max(from_meta))
 }
 
+/// `sc.exe` delegation. `home` is passed to the service as `--home` (see [`service_command_line`]).
 #[cfg(windows)]
-pub struct WindowsScmManager;
+pub struct WindowsScmManager {
+    pub home: Option<std::path::PathBuf>,
+}
 
 #[cfg(windows)]
 impl ServiceManager for WindowsScmManager {
@@ -184,7 +197,7 @@ impl ServiceManager for WindowsScmManager {
             "create",
             SERVICE_NAME,
             "binPath=",
-            &service_command_line(bin_path),
+            &service_command_line(bin_path, self.home.as_deref()),
             "start=",
             "auto",
         ])
@@ -425,10 +438,16 @@ mod command_tests {
 
     #[test]
     fn service_command_line_quotes_the_path_and_adds_service_run() {
-        let line = service_command_line("C:/Program Files/Uika/tachyon-idx.exe");
+        let line = service_command_line("C:/Program Files/Uika/tachyon-idx.exe", None);
         assert_eq!(
             line,
             "\"C:/Program Files/Uika/tachyon-idx.exe\" service-run"
+        );
+        let home = std::path::Path::new(r"C:\Users\Maria\AppData\Local\uika\");
+        assert_eq!(
+            service_command_line(r"C:\bin\tachyon-idx.exe", Some(home)),
+            r#""C:\bin\tachyon-idx.exe" service-run --home "C:\Users\Maria\AppData\Local\uika""#,
+            "no trailing backslash before the closing quote: it would escape it"
         );
     }
 }

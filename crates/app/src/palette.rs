@@ -270,9 +270,12 @@ impl PaletteState {
         }
         Some(if self.status.is_live() {
             "No matches".to_string()
+        } else if matches!(self.status.state, IndexerState::Stale { .. }) {
+            // That status line already starts "Index may be behind: ...".
+            format!("No matches. {}", self.status.line())
         } else {
             format!(
-                "No matches. The index may be behind ({})",
+                "No matches. The index may be behind: {}",
                 self.status.line()
             )
         })
@@ -834,6 +837,15 @@ mod tests {
         };
         assert!(s.empty_text().unwrap().contains("may be behind"));
         assert_eq!(s.status_line(), "Catching up on 2 volumes; 1 drive offline");
+        s.status.state = IndexerState::Stale {
+            reason: r"D:\ is stale".into(),
+        };
+        assert_eq!(
+            s.empty_text().unwrap(),
+            r"No matches. Index may be behind: D:\ is stale; 1 drive offline",
+            "says it once"
+        );
+        s.status.state = IndexerState::CatchingUp { volumes: 2 };
         s.apply_response(resp(50, true, None), false);
         assert_eq!(s.count_text(), "50+ results");
         assert!(s.empty_text().is_none());

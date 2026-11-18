@@ -146,7 +146,7 @@ pub fn parse_with(input: &str, date: &DateCtx) -> QueryPlan {
     for tok in tokenize(input) {
         match tok {
             Tok::Phrase { neg, text } => {
-                let f = fold::key(&text);
+                let f = fold::search_key(&text);
                 if f.is_empty() {
                     continue;
                 }
@@ -157,7 +157,7 @@ pub fn parse_with(input: &str, date: &DateCtx) -> QueryPlan {
                 }
             }
             Tok::Bare { neg: true, text } => {
-                let f = fold::key(&text);
+                let f = fold::search_key(&text);
                 if !f.is_empty() {
                     plan.negs.push(f);
                 }
@@ -217,13 +217,13 @@ fn apply_bare(plan: &mut QueryPlan, text: &str, date: &DateCtx) {
         }
     }
     if text.contains(['\\', '/']) {
-        let frag = fold::key(text).replace('/', "\\");
+        let frag = fold::search_key(text).replace('/', "\\");
         if !frag.is_empty() {
             plan.path_frags.push(frag);
         }
         return;
     }
-    let f = fold::key(text);
+    let f = fold::search_key(text);
     if !f.is_empty() {
         plan.words.push(f);
     }
@@ -234,7 +234,7 @@ fn apply_operator(plan: &mut QueryPlan, key: &str, value: &str, date: &DateCtx) 
         "ext" => {
             let exts: Vec<String> = value
                 .split(';')
-                .map(|e| fold::key(e.trim().trim_start_matches('.')))
+                .map(|e| fold::search_key(e.trim().trim_start_matches('.')))
                 .filter(|e| !e.is_empty())
                 .collect();
             if exts.is_empty() {
@@ -527,6 +527,6 @@ mod tests {
 
     #[test]
     fn unicode_words_fold() {
-        assert_eq!(p("ÜBER Cafe\u{301}").words, vec!["über", "café"]);
+        assert_eq!(p("ÜBER Cafe\u{301}").words, vec!["uber", "cafe"]);
     }
 }

@@ -44,7 +44,16 @@ pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSet
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, c(theme::active().line_strong));
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, c(theme::active().accent));
     v.error_fg_color = c(theme::active().lining);
-    ctx.set_visuals(v);
+    // egui keeps a dark and a light style and, by default, follows the OS theme between them.
+    // Pin it to the face resolved above and style that face, or an OS in light mode swaps in
+    // egui's own unstyled light style (white input box, blue focus ring).
+    let face = if t.light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    };
+    ctx.set_theme(face);
+    ctx.set_visuals_of(face, v);
 
     let mut fonts = FontDefinitions::default();
     for (name, file) in [

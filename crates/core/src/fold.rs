@@ -1,17 +1,25 @@
 //! Unicode normalization and case folding shared by the indexer, the query engine and the CLI (F11).
 //!
-//! Index names are stored NFC. Comparison keys are NFC followed by Unicode lowercase, so
-//! `Café` typed with a combining accent matches `Café` stored precomposed, and `ÜBER` matches
-//! `über` (SQLite's own `lower()` only handles ASCII).
+//! Two keys, for two jobs:
+//!
+//! - [`key`] (identity): NFC, then Unicode lowercase. `Café` typed with a combining accent equals
+//!   `Café` stored precomposed, and `ÜBER` equals `über` (SQLite's own `lower()` only handles
+//!   ASCII). Paths, pins, launch counts and the size pass compare with it, so `résumé` and
+//!   `resume` stay two files.
+//! - [`search_key`] (matching): [`key`] with accents removed, so `cafe` finds `Café` and `uber`
+//!   finds `Über`. Query terms, the FTS `name` column ([`fts_name`]), the `tachyon_match` SQL
+//!   function, ranking and highlighting use it.
 
 use rusqlite::functions::FunctionFlags;
 use rusqlite::Connection;
 use unicode_normalization::UnicodeNormalization;
 
-/// `tachyon_meta` key recording which normalization form `tachyon_fts.name` holds.
+/// `tachyon_meta` key recording which form `tachyon_fts.name` holds.
 pub const FTS_FORM_KEY: &str = "fts_name_form";
-/// Value of [`FTS_FORM_KEY`] once every FTS name is NFC.
+/// Value of [`FTS_FORM_KEY`] from F11: names NFC, case and accents kept. Superseded.
 pub const FTS_FORM_NFC: &str = "nfc1";
+/// Current value of [`FTS_FORM_KEY`]: every FTS name is [`fts_name`] (the search key).
+pub const FTS_FORM_SEARCH: &str = "search2";
 
 /// Returns `s` in Unicode normalization form C.
 pub fn nfc(s: &str) -> String {
@@ -20,7 +28,32 @@ pub fn nfc(s: &str) -> String {
 
 /// Comparison key: NFC, then Unicode lowercase.
 pub fn key(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
     nfc(s).to_lowercase()
+}
+
+/// Matching key: [`key`] without combining marks (accents). Letters with no decomposition
+/// (`ß`, `ø`, `æ`, `ł`) are left as they are.
+pub fn search_key(s: &str) -> String {
+    // Most names are ASCII: no accents to drop, nothing to normalize. This runs per row inside
+    // SQL (`tachyon_match`), so the fast path keeps scans inside the 15 ms budget.
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let base: String = s
+        .nfd()
+        .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
+        .collect();
+    key(&base)
+}
+
+/// The text written to `tachyon_fts.name`: the [`search_key`] of the file name, so a trigram
+/// `MATCH` on a search term finds names regardless of case and accents. Display names come from
+/// `tachyon_files.name`, never from here.
+pub fn fts_name(s: &str) -> String {
+    search_key(s)
 }
 
 /// Ledger and cache key for a file path: the folded path text.
@@ -38,6 +71,15 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
             let text: Option<String> = ctx.get(0)?;
             Ok(text.map(|t| key(&t)))
         },
+    )?;
+    conn.create_scalar_function(
+        "tachyon_match",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let text: Option<String> = ctx.get(0)?;
+            Ok(text.map(|t| search_key(&t)))
+        },
     )
 }
 
@@ -51,6 +93,25 @@ mod tests {
         assert_ne!(nfd, "Café");
         assert_eq!(nfc(nfd), "Café");
         assert_eq!(key(nfd), key("CAFÉ"));
+    }
+
+    #[test]
+    fn search_key_drops_accents_and_key_keeps_them() {
+        assert_eq!(search_key("Café_Über"), "cafe_uber");
+        assert_eq!(search_key("Cafe\u{301}"), "cafe");
+        assert_eq!(
+            search_key("Straße Øre"),
+            "straße øre",
+            "no decomposition, kept"
+        );
+        assert_eq!(search_key("日本語"), "日本語");
+        assert_ne!(key("résumé"), key("resume"), "identity keeps them apart");
+        let conn = Connection::open_in_memory().unwrap();
+        register(&conn).unwrap();
+        let got: String = conn
+            .query_row("SELECT tachyon_match('ÉLAN Vital')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(got, "elan vital");
     }
 
     #[test]
