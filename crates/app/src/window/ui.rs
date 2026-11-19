@@ -23,8 +23,11 @@ fn c(rgb: Rgb) -> Color32 {
     Color32::from_rgb(rgb.0, rgb.1, rgb.2)
 }
 
-/// Installs visuals and installed Windows fonts. The first installed canon face wins; Segoe UI
-/// and Meiryo (Japanese) are the fallbacks the theme names.
+/// Archivo Regular, the palette's text face (design system `ui` family).
+const ARCHIVO: &[u8] = include_bytes!("../../assets/fonts/Archivo-Regular.ttf");
+
+/// Installs visuals and fonts: the embedded Archivo face first, then the installed Segoe UI and
+/// Meiryo (Japanese) as fallbacks for glyphs Archivo lacks.
 pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSetting) {
     let t = theme::activate(family, setting, system_uses_light_theme());
     let mut v = if t.light {
@@ -81,6 +84,17 @@ pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSet
             list.insert(0, f);
         }
     }
+    // Archivo (SIL OFL 1.1, `assets/fonts/OFL.txt`) is embedded and leads the proportional
+    // family; Segoe UI and Meiryo stay behind it for glyphs Archivo lacks, Japanese included.
+    fonts.font_data.insert(
+        "archivo".to_string(),
+        std::sync::Arc::new(FontData::from_static(ARCHIVO)),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "archivo".to_string());
     ctx.set_fonts(fonts);
 }
 

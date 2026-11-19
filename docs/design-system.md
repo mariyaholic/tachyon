@@ -48,7 +48,7 @@ Brand surfaces use three families from Google Fonts, all under the SIL Open Font
 
 Do not set more than one `hero` per surface, and never set body text in `display`.
 
-The palette window itself uses `ui`: Segoe UI, falling back to Meiryo for Japanese names, then the system face. It is a system font on Windows; nothing is bundled yet.
+The palette window uses `ui`: Archivo Regular, embedded in the app (`crates/app/assets/fonts/`, with its OFL licence). Installed Segoe UI and then Meiryo fill in glyphs Archivo lacks, Japanese names included.
 
 - `query` 18px for the search field.
 - `row-name` 15px for the name line of a result.
@@ -99,7 +99,7 @@ The app icon is not settled yet. Until it is, set the name in `hero` where a mar
 | `display` | Anybody, "Arial Black", sans-serif |
 | `body` | Archivo, "Segoe UI", system-ui, sans-serif |
 | `mono` | "IBM Plex Mono", Consolas, monospace |
-| `ui` | "Segoe UI", Meiryo, system-ui, sans-serif |
+| `ui` | Archivo, "Segoe UI", Meiryo, system-ui, sans-serif |
 
 | Style | Family | Size / line | Weight | Use |
 |---|---|---|---|---|

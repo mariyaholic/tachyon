@@ -428,4 +428,8 @@ silent, ambiguous or could not be followed as written.
   lists and jumps of more than three rows snap. Hiding stays instant. Input is never delayed. Both
   are skipped when Windows' "Animate controls and elements inside windows" is off. The window also
   sets `DWMWA_TRANSITIONS_FORCEDISABLED`, so Windows adds no open or close effect of its own.
+- **Embedded palette face (2026-11-19).** The palette drew with installed Segoe UI. It now embeds
+  Archivo Regular (`crates/app/assets/fonts/Archivo-Regular.ttf`, 110 KB, SIL OFL 1.1 with
+  `OFL.txt` beside it) at the head of the proportional family. Segoe UI and Meiryo stay behind it
+  for glyphs Archivo lacks, Japanese included.
 

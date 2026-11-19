@@ -28,7 +28,7 @@
 
 ### palette-motion (open)
 - From→To: claude.tower → claude.tower
-- Done: entrance edge (70 ms, stays drawn) and selection slide (50 ms) in `motion.rs`, skipped when the OS animation setting is off; DWM open and close transitions turned off; brand design system written to `docs/design-system.md` with `docs/design-system/{tokens.json,components.css}`, mirrored in the claude.ai artifact "Tachyon"
+- Done: entrance edge (70 ms, stays drawn) and selection slide (50 ms) in `motion.rs`, skipped when the OS animation setting is off; DWM open and close transitions turned off; brand design system written to `docs/design-system.md` with `docs/design-system/{tokens.json,components.css}`, mirrored in the claude.ai artifact "Tachyon"; palette text face is embedded Archivo Regular (OFL, `crates/app/assets/fonts/`), checked under Wine
 - Next: watch both on real Windows at 60 Hz and above; confirm the DWM attribute removes the OS fade
 - Files: crates/app/src/motion.rs, crates/app/src/window/{ui,mod}.rs, Cargo.toml, docs/architecture-baseline.md, docs/design-system.md, docs/design-system/
 - Verify: motion unit tests; Wine run shows intermediate selection positions over about three 60 fps frames per key press
