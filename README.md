@@ -1,3 +1,5 @@
+![Tachyon](crates/app/assets/banners/tachyon-promo.png)
+
 # Tachyon
 
 _made by [maria](https://github.com/mariyaholic)_
