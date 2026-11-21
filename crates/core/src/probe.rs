@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use std::path::Path;
 
-use crate::db::{list_volumes, open_readonly};
+use crate::db::open_readonly;
 use crate::exit::Exit;
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,8 +110,23 @@ pub fn build_probe_doc(
 
 fn read_ledger_health(conn: &Connection) -> crate::exit::Result<(i64, bool)> {
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM tachyon_files", [], |r| r.get(0))?;
-    let vols = list_volumes(conn)?;
-    let stale = vols.is_empty() || vols.iter().any(|v| v.state != "idle");
+    let has_volumes: bool =
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM tachyon_volumes)", [], |r| {
+            r.get(0)
+        })?;
+    let online_unhealthy: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM tachyon_volumes v
+             WHERE v.state <> 'idle'
+               AND NOT EXISTS (
+                   SELECT 1 FROM tachyon_meta m
+                   WHERE m.key = 'volume.' || v.id || '.offline' AND m.value = '1'
+               )
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    let stale = !has_volumes || online_unhealthy;
     Ok((count, stale))
 }
 
@@ -120,5 +135,30 @@ pub fn status_probe_exit(doc: &ProbeDocument) -> Exit {
         Exit::Ok
     } else {
         Exit::NotFound
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{open_writer, set_meta, upsert_volume};
+
+    #[test]
+    fn offline_volume_does_not_fail_probe_health() {
+        let dir = std::env::temp_dir().join(format!("tachyon-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("sugu.sqlite");
+        {
+            let conn = open_writer(&db, 2000).unwrap();
+            upsert_volume(&conn, r"C:\", Some(1), "walk", None, Some(1), "idle").unwrap();
+            let off =
+                upsert_volume(&conn, r"E:\", Some(2), "walk", None, Some(1), "stale").unwrap();
+            set_meta(&conn, &format!("volume.{off}.offline"), "1").unwrap();
+        }
+        let doc = build_probe_doc(&db, 2000, None);
+        assert!(!doc.stale);
+        assert_eq!(status_probe_exit(&doc), Exit::Ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

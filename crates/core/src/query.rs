@@ -146,7 +146,14 @@ pub fn query_with(
 ) -> Result<QueryResponse> {
     let stale: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM tachyon_volumes WHERE state IN ('stale', 'error'))",
+            "SELECT EXISTS(
+                 SELECT 1 FROM tachyon_volumes v
+                 WHERE v.state IN ('stale', 'error')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM tachyon_meta m
+                       WHERE m.key = 'volume.' || v.id || '.offline' AND m.value = '1'
+                   )
+             )",
             [],
             |r| r.get(0),
         )
@@ -1120,7 +1127,7 @@ mod tests {
         let c = ro(&dir);
         let r = query_index(&c, "report_usb", &QueryFilter::default()).unwrap();
         assert!(r.results.is_empty());
-        assert!(r.stale && r.sizes_partial);
+        assert!(!r.stale && r.sizes_partial);
         let f = QueryFilter {
             include_offline: true,
             ..Default::default()
@@ -1315,6 +1322,17 @@ mod tests {
                 .unwrap()
                 .stale
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_volume_does_not_mark_query_stale() {
+        let (dir, conn) = fixture("offlinestale");
+        let off = upsert_volume(&conn, r"E:\", Some(2), "walk", None, Some(1), "stale").unwrap();
+        crate::db::set_meta(&conn, &format!("volume.{off}.offline"), "1").unwrap();
+        let c = ro(&dir);
+        let r = query_index(&c, "report", &QueryFilter::default()).unwrap();
+        assert!(!r.stale, "offline stale volume must not mark query stale");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

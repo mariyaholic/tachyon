@@ -64,6 +64,8 @@ test. No code writes it.
 | G-V9 | `walk_directory` has no stop check, so `stop_drive` and `shutdown` wait for a running walk to finish. | fixed: same commit. `walk_directory_until` takes a stop check; a stopped walk commits its chunk, marks the volume `stale` and returns `cancelled` |
 | G-V10 | The size thread is joined by `thread::scope`; when the pump returns an error, or with `index --volume --once`, the scope waits for the whole size pass. | fixed: `fix(idx): stop the size pass when the pump returns` (R5) |
 | G-V11 | Two writer connections (pump, size pass) contend with a 2 s busy timeout; a snapshot upgrade in a deferred transaction fails at once with Busy. | fixed: `fix(idx): let the size pass and the pump share the write lock` (R1) |
+| G-V12 | `pump_journal` always read with `BytesToWaitFor = 1`, blocking indefinitely during `catchup` when the tail had no matching records. | fixed: `read_request` uses `BytesToWaitFor = 0` while `!live` and marks live on an empty catch-up read |
+| G-V13 | `supervise` started configured `roots` on absent drives, failing them into `error` instead of keeping them `stale`. | fixed: `supervise` filters startup `plan` entries by the drive mask |
 
 ## 2. USN resume decision and cursor
 
@@ -216,8 +218,9 @@ only (`service.rs:143,150`).
 | G-P5 | `prune_missing` removes ledger rows after a page is appended, so the next `LoadMore` offset (`results.len()`) is smaller than the rows consumed and can repeat rows. | harmless: only ledger rows (volume 0) whose file vanished; at worst one repeated row |
 | G-P6 | A hotkey press while the palette is visible runs `show` and clears the input (P7). | harmless: matches "open fresh each time"; the baseline gives no toggle rule |
 | G-P7 | An unparsable `hotkey` in the settings file is ignored at P17 with no notice. | harmless: the old binding stays and `tachyon hotkey set` validates |
-| G-P8 | Status (`derive_status`) is computed once per show. | harmless: the palette is open for seconds |
+| G-P8 | Status (`derive_status`) is computed once per show, and `on_show` with no DB leaves the default `Live` state; `poll_refresh` did not update `status` after catching up. | fixed: `on_show` sets `Stale("nothing is indexed yet")` when no DB exists, and `poll_refresh` refreshes `status` when results update |
 | G-P9 | Down with a history entry loaded and results present moves the selection and cannot go back through history. | harmless: baseline table gives Up as the only history key when results exist |
+| G-P10 | Non-`--background` start left `shown_at = None`, skipping focus-loss hide and racing `ViewportCommand::Focus`; `WM_REBIND` overwrote `current` on failed register; `HotkeyConflict` cleared visible input/results; `DRAG_STARTED` could stick after a cancelled drag or hide. | fixed: initialize `shown_at` and `motion`, gate focus-loss hide on `!pending_focus`, roll back `current` on failed rebind, skip `show` when already visible on conflict, reset `DRAG_STARTED` after `drag_out` and on `hide` |
 
 ## 6. Indexer status shown to the user
 
@@ -283,3 +286,4 @@ Flags (`query.rs:174-176,250-256`):
 | G-Q3 | The FTS driver returns the first `cap` matches in storage order. For a common word the exact or prefix match can lie beyond the cap and never reaches the ranker. | fixed: `fix(core): fetch exact and prefix matches before the FTS cap` (R6) |
 | G-Q4 | The progress budget also covers path resolution inside `collect_rows`, so a slow path lookup can end a scan early. | harmless: the stop is reported through `stopped` and `more` |
 | G-Q5 | The wall-clock budget makes the cut-off depend on machine load: a query preempted for more than 15 ms during a scan reports `more` with fewer rows. | harmless: the flags say so and the next keystroke or page re-runs the query |
+| G-Q6 | Offline volumes (`volume.<id>.offline = 1`) marked `query.stale`, `index_mark`, and `probe` health stale. | fixed: excluded offline volumes from `query_with`, `index_mark`, and `read_ledger_health` |

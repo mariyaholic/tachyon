@@ -452,9 +452,19 @@ impl PaletteController {
         if let Some(l) = &self.ledger {
             self.state.history = l.history(200).unwrap_or_default();
         }
-        if let Some(c) = &self.conn {
-            if let Ok(s) = derive_status(c, self.service) {
-                self.state.status = s;
+        match &self.conn {
+            Some(c) => {
+                if let Ok(s) = derive_status(c, self.service) {
+                    self.state.status = s;
+                }
+            }
+            None => {
+                self.state.status = IndexerStatus {
+                    state: IndexerState::Stale {
+                        reason: "nothing is indexed yet".to_string(),
+                    },
+                    offline: 0,
+                };
             }
         }
         self.state.reset_for_show();
@@ -606,6 +616,11 @@ impl PaletteController {
                     .state
                     .selected
                     .min(self.state.results.len().saturating_sub(1));
+            }
+        }
+        if let Some(c) = &self.conn {
+            if let Ok(s) = derive_status(c, self.service) {
+                self.state.status = s;
             }
         }
         true
@@ -1008,6 +1023,7 @@ mod tests {
         c.state.input = "notes".into();
         c.search().unwrap();
         assert!(c.state.stale);
+        assert!(matches!(c.state.status.state, IndexerState::Stale { .. }));
         assert!(c.refresh_pending());
         assert!(
             refresh::requested_at(&paths.db).is_some(),
@@ -1027,12 +1043,31 @@ mod tests {
         assert!(c.poll_refresh());
         assert_eq!(c.state.results.len(), 3);
         assert!(!c.state.stale);
+        assert_eq!(c.state.status.state, IndexerState::WalkOnly);
         assert_eq!(
             c.state.selected_result().unwrap().path,
             picked,
             "selection kept"
         );
         assert!(!c.refresh_pending(), "settled index ends the watch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_show_without_database_sets_stale_status() {
+        let dir = std::env::temp_dir().join(format!("tachyon-pal-nodb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::from_home(dir.clone());
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut c = PaletteController::new(paths, cfg, ProgramEnv::default());
+        c.on_show();
+        assert_eq!(
+            c.state.status.state,
+            IndexerState::Stale {
+                reason: "nothing is indexed yet".into(),
+            }
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -63,8 +63,12 @@ impl IndexMark {
 
 pub fn index_mark(conn: &Connection) -> Result<IndexMark> {
     conn.query_row(
-        "SELECT COALESCE(MAX(indexed_at), 0), COALESCE(SUM(state <> 'idle'), 0)
-         FROM tachyon_volumes",
+        "SELECT COALESCE(MAX(v.indexed_at), 0), COALESCE(SUM(v.state <> 'idle'), 0)
+         FROM tachyon_volumes v
+         WHERE NOT EXISTS (
+             SELECT 1 FROM tachyon_meta m
+             WHERE m.key = 'volume.' || v.id || '.offline' AND m.value = '1'
+         )",
         [],
         |r| {
             Ok(IndexMark {
@@ -117,6 +121,12 @@ mod tests {
         let after = index_mark(&conn).unwrap();
         assert!(after.settled());
         assert_ne!(after, stale);
+        let off = upsert_volume(&conn, r"F:\", Some(2), "walk", None, Some(1), "stale").unwrap();
+        crate::db::set_meta(&conn, &format!("volume.{off}.offline"), "1").unwrap();
+        assert!(
+            index_mark(&conn).unwrap().settled(),
+            "offline stale volume does not keep index_mark busy"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

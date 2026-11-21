@@ -288,6 +288,10 @@ thread_local! {
     static DRAG_STARTED: Cell<bool> = const { Cell::new(false) };
 }
 
+pub fn reset_drag_started() {
+    DRAG_STARTED.with(|d| d.set(false));
+}
+
 pub fn draw(
     ctx: &egui::Context,
     ctl: &mut PaletteController,
@@ -456,7 +460,7 @@ pub fn draw(
 fn drag_out_if_needed(ui: &egui::Ui, resp: &egui::Response, row: &QueryResultRow) {
     let released = ui.input(|i| i.pointer.any_released());
     if released {
-        DRAG_STARTED.with(|d| d.set(false));
+        reset_drag_started();
     }
     if !resp.dragged() || DRAG_STARTED.with(Cell::get) {
         return;
@@ -472,6 +476,7 @@ fn drag_out_if_needed(ui: &egui::Ui, resp: &egui::Response, row: &QueryResultRow
         if let Some(hwnd) = find_window() {
             let _ = crate::shell::drag_out(hwnd, std::path::Path::new(&row.path));
         }
+        reset_drag_started();
     }
 }
 

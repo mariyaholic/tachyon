@@ -86,15 +86,18 @@ pub fn run(paths: Paths, config: ConfigCache, background: bool) -> Result<()> {
                 hotkey_thread::spawn(binding, tx, Arc::clone(&rebind2), cc.egui_ctx.clone());
             let mut ctl = PaletteController::new(paths, config, ProgramEnv::capture());
             ctl.service = tachyon_idx::service::query_service_state();
+            let mut motion = crate::motion::Motion::default();
+            let now = std::time::Instant::now();
             if !background {
                 ctl.on_show();
+                motion.on_show(ui::client_area_animation(), ctl.state.selected, now);
             }
             Ok(Box::new(PaletteApp {
                 ctl,
                 rx,
                 visible: !background,
-                shown_at: None,
-                motion: crate::motion::Motion::default(),
+                shown_at: (!background).then_some(now),
+                motion,
                 os_transitions_off: false,
                 pending_focus: !background,
                 pending_place: !background,
@@ -136,7 +139,9 @@ impl eframe::App for PaletteApp {
                 UiMsg::Show { scope } => self.show(ctx, scope),
                 UiMsg::HotkeyConflict(text) => {
                     // `show` runs `on_show`, which clears the notice: set it afterwards.
-                    self.show(ctx, None);
+                    if !self.visible {
+                        self.show(ctx, None);
+                    }
                     self.ctl.state.notice = Some(text);
                 }
             }
@@ -177,9 +182,10 @@ impl eframe::App for PaletteApp {
         );
 
         let lost_focus = ctx.input(|i| i.viewport().focused == Some(false));
-        let settled = self
-            .shown_at
-            .is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(400));
+        let settled = !self.pending_focus
+            && self
+                .shown_at
+                .is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(400));
         if self.hide_requested || (lost_focus && settled) {
             self.hide(ctx);
         }
@@ -228,6 +234,7 @@ impl PaletteApp {
     fn hide(&mut self, ctx: &egui::Context) {
         self.visible = false;
         self.hide_requested = false;
+        ui::reset_drag_started();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 }

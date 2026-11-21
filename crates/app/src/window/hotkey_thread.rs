@@ -14,7 +14,6 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, SetEvent, WaitForSingleObject,
     EVENT_MODIFY_STATE,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_APP,
     WM_HOTKEY,
@@ -147,9 +146,10 @@ pub fn spawn(
                     } else if msg.message == WM_REBIND {
                         let next = rebind.lock().unwrap_or_else(|e| e.into_inner()).take();
                         if let Some(next) = next {
-                            UnregisterHotKey(null_mut(), current.id);
-                            notify(reg.register(&next), &next);
-                            current = next;
+                            notify(
+                                crate::tray::rebind_hotkey(&mut reg, &mut current, &next),
+                                &next,
+                            );
                         }
                     }
                 }

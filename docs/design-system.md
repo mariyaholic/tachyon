@@ -69,7 +69,9 @@ No bold in the palette. Emphasis comes from colour (`accent-bright`) and the mat
 
 Text markers instead of icons inside the palette: `pinned` in `accent`, `cloud` in `secondary`, both `meta` size, right side of the row.
 
-The app icon is not settled yet. Until it is, set the name in `hero` where a mark would go.
+`crates/app/assets/icons/` holds `tachyon.svg`, `tachyon.ico`, and `tachyon.png`, and
+`crates/app/assets/banners/tachyon-promo.png` serves as the README banner. They are not yet
+wired into the Windows executable, palette viewport, or tray icon.
 
 ## Tokens
 

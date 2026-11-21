@@ -3,6 +3,11 @@ name = "tachyon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Fast Windows filename indexer and keyboard-first launcher palette"
 
 [[bin]]
 name = "tachyon"

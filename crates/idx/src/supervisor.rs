@@ -369,7 +369,11 @@ fn supervise(
     let mut mask = platform.drive_mask();
     reconcile_at_start(conn, &drives, mask)?;
     for entry in plan(&drives, &cfg.roots, cfg.walk_removable) {
-        sup.start(entry);
+        let present =
+            drive_letter(&entry.mount).is_none_or(|l| mask & (1 << (l as u32 - 'A' as u32)) != 0);
+        if present {
+            sup.start(entry);
+        }
     }
     let mut failures: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending: BTreeMap<String, Pending> = BTreeMap::new();
@@ -975,6 +979,46 @@ mod tests {
         assert_eq!(rows(e), 1, "same serial keeps its rows");
         assert_eq!(rows(f), 0, "other serial rebuilds F:");
         assert_eq!(get_volume(&conn, f).unwrap().unwrap().serial, Some(99));
+        stop.stop();
+        t.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_does_not_launch_roots_on_absent_drives() {
+        let dir = tmp("absentroot");
+        let db = dir.join("sugu.sqlite");
+        {
+            let conn = open_writer(&db, 2000).unwrap();
+            upsert_volume(&conn, r"G:\notes", Some(3), "walk", None, Some(1), "idle").unwrap();
+        }
+        let platform = Arc::new(Fake {
+            mask: AtomicU32::new(0),
+            drives: Mutex::new(Vec::new()),
+        });
+        let cfg = Config {
+            roots: vec![r"G:\notes".into()],
+            ..Config::default()
+        };
+        let starts = Arc::new(AtomicU32::new(0));
+        let st = Arc::clone(&starts);
+        let worker: Arc<WorkerFn> = Arc::new(move |_e, _s| {
+            st.fetch_add(1, Ordering::SeqCst);
+            Err(Error::NotFound("drive gone".into()))
+        });
+        let stop = StopSignal::new();
+        let (d, c, p, s) = (db.clone(), cfg, platform.clone(), Arc::clone(&stop));
+        let t = std::thread::spawn(move || run(&d, &c, p, worker, &s, Duration::from_millis(10)));
+        let conn = open_writer(&db, 2000).unwrap();
+        for _ in 0..200 {
+            if get_volume(&conn, 1).unwrap().unwrap().state == "stale" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert_eq!(get_volume(&conn, 1).unwrap().unwrap().state, "stale");
         stop.stop();
         t.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

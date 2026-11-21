@@ -69,13 +69,15 @@ pub fn parse_journal_data(buf: &[u8]) -> Result<JournalInfo> {
     })
 }
 
-/// `READ_USN_JOURNAL_DATA_V0` that blocks until at least one byte of records is available.
-pub fn read_request(start_usn: i64, reason_mask: u32, journal_id: i64) -> [u8; 40] {
+/// `READ_USN_JOURNAL_DATA_V0`. When `wait` is true, blocks until at least one byte of records is
+/// available; when false (catch-up), returns at once with whatever records are ready.
+pub fn read_request(start_usn: i64, reason_mask: u32, journal_id: i64, wait: bool) -> [u8; 40] {
     let mut b = [0u8; 40];
     b[0..8].copy_from_slice(&start_usn.to_le_bytes());
     b[8..12].copy_from_slice(&reason_mask.to_le_bytes());
     // ReturnOnlyOnClose = 0 (bytes 12..16), Timeout = 0 (16..24)
-    b[24..32].copy_from_slice(&1u64.to_le_bytes()); // BytesToWaitFor
+    let bytes_to_wait: u64 = if wait { 1 } else { 0 };
+    b[24..32].copy_from_slice(&bytes_to_wait.to_le_bytes()); // BytesToWaitFor
     b[32..40].copy_from_slice(&journal_id.to_le_bytes());
     b
 }
@@ -194,11 +196,12 @@ pub fn mark_live(conn: &Connection, volume_id: i64) -> Result<()> {
     set_phase(conn, volume_id, "live")
 }
 
-/// One blocking read from the journal.
+/// One read from the journal.
 pub trait JournalSource {
-    /// Records from `start_usn` plus the cursor to continue from. `None` means the read was
-    /// cancelled (shutdown) and the loop should end.
-    fn read(&mut self, start_usn: i64) -> Result<Option<(i64, Vec<UsnRecord>)>>;
+    /// Records from `start_usn` plus the cursor to continue from. When `wait` is false, the read
+    /// must not block if no matching records are ready. `None` means the read was cancelled
+    /// (shutdown) and the loop should end.
+    fn read(&mut self, start_usn: i64, wait: bool) -> Result<Option<(i64, Vec<UsnRecord>)>>;
 }
 
 pub struct LiveVolume<'a> {
@@ -243,13 +246,17 @@ pub fn pump_journal(
                 break;
             }
         }
-        let Some((next, records)) = source.read(cursor)? else {
+        let Some((next, records)) = source.read(cursor, live)? else {
             break;
         };
         report.reads += 1;
         report.records += records.len();
         if records.is_empty() {
             cursor = next;
+            if !live {
+                live = true;
+                retry_busy(stop, || on_live(conn))?;
+            }
             continue;
         }
         let chunks: Vec<&[UsnRecord]> = records.chunks(LIVE_BATCH).collect();
@@ -534,8 +541,8 @@ pub mod win {
     }
 
     impl JournalSource for ReadJournal<'_> {
-        fn read(&mut self, start_usn: i64) -> Result<Option<(i64, Vec<UsnRecord>)>> {
-            let req = read_request(start_usn, REASON_MASK, self.journal_id);
+        fn read(&mut self, start_usn: i64, wait: bool) -> Result<Option<(i64, Vec<UsnRecord>)>> {
+            let req = read_request(start_usn, REASON_MASK, self.journal_id, wait);
             match ioctl(
                 self.handle,
                 FSCTL_READ_USN_JOURNAL,
@@ -775,7 +782,7 @@ mod tests {
 
     #[test]
     fn read_request_layout_blocks_for_one_byte() {
-        let r = read_request(4096, REASON_MASK, 0x1122);
+        let r = read_request(4096, REASON_MASK, 0x1122, true);
         assert_eq!(i64::from_le_bytes(r[0..8].try_into().unwrap()), 4096);
         assert_eq!(
             u32::from_le_bytes(r[8..12].try_into().unwrap()),
@@ -790,9 +797,16 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(r[24..32].try_into().unwrap()),
             1,
-            "BytesToWaitFor 1"
+            "BytesToWaitFor 1 when waiting"
         );
         assert_eq!(i64::from_le_bytes(r[32..40].try_into().unwrap()), 0x1122);
+
+        let nowait = read_request(4096, REASON_MASK, 0x1122, false);
+        assert_eq!(
+            u64::from_le_bytes(nowait[24..32].try_into().unwrap()),
+            0,
+            "BytesToWaitFor 0 during catchup"
+        );
     }
 
     #[test]
@@ -866,7 +880,7 @@ mod tests {
     struct Script(Vec<(i64, Vec<UsnRecord>)>);
 
     impl JournalSource for Script {
-        fn read(&mut self, _start: i64) -> Result<Option<(i64, Vec<UsnRecord>)>> {
+        fn read(&mut self, _start: i64, _wait: bool) -> Result<Option<(i64, Vec<UsnRecord>)>> {
             Ok(if self.0.is_empty() {
                 None
             } else {
@@ -1104,6 +1118,73 @@ mod tests {
             &|| 1,
         )
         .unwrap();
+        assert_eq!(get_volume(&conn, vol).unwrap().unwrap().state, "idle");
+        assert_eq!(
+            tachyon_core::db::get_meta(&conn, &format!("volume.{vol}.phase"))
+                .unwrap()
+                .as_deref(),
+            Some("live")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catchup_with_empty_read_marks_live_without_blocking() {
+        struct Recording {
+            calls: Vec<(i64, bool)>,
+            replies: Vec<(i64, Vec<UsnRecord>)>,
+        }
+        impl JournalSource for Recording {
+            fn read(
+                &mut self,
+                start_usn: i64,
+                wait: bool,
+            ) -> Result<Option<(i64, Vec<UsnRecord>)>> {
+                self.calls.push((start_usn, wait));
+                Ok(if self.replies.is_empty() {
+                    None
+                } else {
+                    Some(self.replies.remove(0))
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("tachyon-pump5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut conn = open_writer(&dir.join("sugu.sqlite"), 2000).unwrap();
+        let vol =
+            upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "indexing").unwrap();
+        set_phase(&conn, vol, "catchup").unwrap();
+        let mut src = Recording {
+            calls: Vec::new(),
+            replies: vec![(300, Vec::new())],
+        };
+        let target = LiveVolume {
+            volume_id: vol,
+            mount: r"C:\",
+            root_frn: 5,
+        };
+        let mut live_calls = 0;
+        pump_journal(
+            &mut conn,
+            &target,
+            100,
+            &mut src,
+            &BatchOptions::default(),
+            &SizeFake,
+            &mut |_, _| Ok(0),
+            500,
+            &mut |c| {
+                live_calls += 1;
+                mark_live(c, vol)
+            },
+            &|| false,
+            &|| 1,
+        )
+        .unwrap();
+        assert_eq!(src.calls, vec![(100, false), (300, true)]);
+        assert_eq!(live_calls, 1);
         assert_eq!(get_volume(&conn, vol).unwrap().unwrap().state, "idle");
         assert_eq!(
             tachyon_core::db::get_meta(&conn, &format!("volume.{vol}.phase"))
