@@ -12,6 +12,10 @@ pub enum Exit {
     Refused = 4,
     Unsupported = 5,
     Busy = 6,
+    /// NOT AN ERROR. `tachyon query` found nothing (owner decision N05, 2026-11-18). grep uses 1
+    /// for this, but 1 is `Io` here, so "no matches" takes the next free code. Only `query`
+    /// returns it; every other command, and a query with empty text, still exits 0.
+    NoMatch = 7,
 }
 
 impl Exit {
@@ -19,7 +23,7 @@ impl Exit {
         self as i32
     }
 
-    pub fn all() -> [Exit; 7] {
+    pub fn all() -> [Exit; 8] {
         [
             Self::Ok,
             Self::Io,
@@ -28,6 +32,7 @@ impl Exit {
             Self::Refused,
             Self::Unsupported,
             Self::Busy,
+            Self::NoMatch,
         ]
     }
 }
@@ -83,6 +88,7 @@ mod tests {
     #[test]
     fn exit_codes_are_unique() {
         let codes: BTreeSet<i32> = Exit::all().into_iter().map(Exit::code).collect();
-        assert_eq!(codes.len(), 7);
+        assert_eq!(codes.len(), 8);
+        assert_eq!(Exit::NoMatch.code(), 7, "scripts depend on this value");
     }
 }

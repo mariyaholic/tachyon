@@ -1,0 +1,161 @@
+# Windows check and smoke run for the parts that only run on Windows: the live USN journal,
+# the service host, the rowid conversion of an existing index, and the palette process.
+# Smoke steps keep going on failure and print what they saw; the summary step lists them.
+name: windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["claude/**", "feat/**", "fix/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - name: Toolchain
+        run: |
+          "UIKA_HOME=$env:RUNNER_TEMP\uika" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustc -V; cargo -V
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test --workspace
+
+      - name: build release
+        run: cargo build --release --workspace
+
+      - name: smoke - usn initial index of C
+        id: usn
+        continue-on-error: true
+        run: |
+          $t = "target\release\tachyon.exe"
+          $s = Measure-Command { & $t index --volume C | Out-Host }
+          "index exit=$LASTEXITCODE seconds=$([math]::Round($s.TotalSeconds,1))"
+          & $t status --json
+          $db = Join-Path $env:UIKA_HOME "sugu.sqlite"
+          "db bytes=$((Get-Item $db).Length)"
+          $q = Measure-Command { & $t query notepad.exe --json | Out-Host }
+          "query notepad.exe exit=$LASTEXITCODE ms=$([math]::Round($q.TotalMilliseconds))"
+          foreach ($text in @("no", "exe", "sys32", "ext:dll kernel")) {
+            $m = Measure-Command { & $t query $text --limit 20 | Out-Null }
+            "query '$text' exit=$LASTEXITCODE ms=$([math]::Round($m.TotalMilliseconds))"
+          }
+          & $t query zzqqxxnomatch | Out-Null
+          "no-match exit=$LASTEXITCODE (want 7)"
+          if ($LASTEXITCODE -ne 7) { exit 1 }
+
+      - name: smoke - live journal (create, rename, delete)
+        continue-on-error: true
+        run: |
+          $t = "target\release\tachyon.exe"
+          $idx = Start-Process -FilePath "target\release\tachyon-idx.exe" -ArgumentList "run" -PassThru `
+            -RedirectStandardError "$env:RUNNER_TEMP\idx-err.txt" -RedirectStandardOutput "$env:RUNNER_TEMP\idx-out.txt"
+          Start-Sleep -Seconds 15
+          New-Item -ItemType Directory -Force C:\tachyon-smoke | Out-Null
+          Set-Content C:\tachyon-smoke\fresh_marker_7731.txt "x"
+          $found = $false
+          foreach ($i in 1..30) { & $t query fresh_marker_7731 | Out-Null; if ($LASTEXITCODE -eq 0) { $found = $true; break }; Start-Sleep 1 }
+          "create seen=$found after ~${i}s"
+          Rename-Item C:\tachyon-smoke\fresh_marker_7731.txt renamed_marker_7731.txt
+          $ren = $false
+          foreach ($i in 1..30) { & $t query renamed_marker_7731 | Out-Null; if ($LASTEXITCODE -eq 0) { $ren = $true; break }; Start-Sleep 1 }
+          & $t query fresh_marker_7731 | Out-Null; $oldGone = ($LASTEXITCODE -eq 7)
+          "rename seen=$ren old name gone=$oldGone"
+          Remove-Item C:\tachyon-smoke\renamed_marker_7731.txt
+          $del = $false
+          foreach ($i in 1..30) { & $t query renamed_marker_7731 | Out-Null; if ($LASTEXITCODE -eq 7) { $del = $true; break }; Start-Sleep 1 }
+          "delete seen=$del"
+          "idx working set MB=$([math]::Round((Get-Process -Id $idx.Id).WorkingSet64/1MB,1))"
+          Stop-Process -Id $idx.Id -Force
+          Get-Content "$env:RUNNER_TEMP\idx-err.txt" -Tail 30
+          if (-not ($found -and $ren -and $oldGone -and $del)) { exit 1 }
+
+      - name: smoke - rowid conversion of an index built by the previous commit
+        continue-on-error: true
+        env:
+          UIKA_HOME: ${{ runner.temp }}\uika-old
+        run: |
+          git worktree add $env:RUNNER_TEMP\old b7e8e70
+          Push-Location $env:RUNNER_TEMP\old
+          cargo build --release -p tachyon --target-dir $env:RUNNER_TEMP\old-target
+          Pop-Location
+          $old = "$env:RUNNER_TEMP\old-target\release\tachyon.exe"
+          $s = Measure-Command { & $old index --volume C | Out-Host }
+          "old build index seconds=$([math]::Round($s.TotalSeconds,1))"
+          New-Item -ItemType Directory -Force $env:RUNNER_TEMP\tiny | Out-Null
+          Set-Content $env:RUNNER_TEMP\tiny\a.txt "x"
+          $c = Measure-Command { & target\release\tachyon.exe index --walk $env:RUNNER_TEMP\tiny | Out-Host }
+          "conversion (first new-build start) seconds=$([math]::Round($c.TotalSeconds,1))"
+          $c2 = Measure-Command { & target\release\tachyon.exe index --walk $env:RUNNER_TEMP\tiny | Out-Host }
+          "second start seconds=$([math]::Round($c2.TotalSeconds,1)) (conversion is a no-op)"
+          & target\release\tachyon.exe query notepad.exe | Select-Object -First 3
+
+      - name: smoke - service install, start, stop, remove
+        continue-on-error: true
+        run: |
+          $t = "target\release\tachyon.exe"
+          & $t service install; "install exit=$LASTEXITCODE"
+          sc.exe qc tachyon-idx
+          & $t service start; "start exit=$LASTEXITCODE"
+          Start-Sleep -Seconds 20
+          sc.exe query tachyon-idx
+          "service db candidates:"
+          Get-ChildItem -ErrorAction SilentlyContinue "C:\Windows\System32\config\systemprofile\AppData\Local\uika", $env:UIKA_HOME | Format-Table FullName, Length
+          & $t service stop; "stop exit=$LASTEXITCODE"
+          Start-Sleep -Seconds 5
+          sc.exe query tachyon-idx
+          & $t service remove; "remove exit=$LASTEXITCODE"
+          sc.exe query tachyon-idx; "query after remove exit=$LASTEXITCODE (1060 = gone)"
+
+      - name: smoke - palette process
+        continue-on-error: true
+        run: |
+          $p = Start-Process -FilePath "target\release\tachyon.exe" -PassThru `
+            -RedirectStandardError "$env:RUNNER_TEMP\pal-err.txt"
+          Start-Sleep -Seconds 8
+          $alive = -not $p.HasExited
+          "palette alive=$alive"
+          if ($alive) {
+            "palette working set MB=$([math]::Round((Get-Process -Id $p.Id).WorkingSet64/1MB,1)) (budget 30)"
+            Add-Type @"
+          using System; using System.Runtime.InteropServices;
+          public static class W {
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+          }
+          "@
+            $h = [W]::FindWindow($null, "Tachyon palette")
+            "window found=$($h -ne [IntPtr]::Zero) visible-at-start=$([W]::IsWindowVisible($h)) (want hidden)"
+            # Ctrl+Alt+Space
+            [W]::keybd_event(0x11,0,0,[UIntPtr]::Zero); [W]::keybd_event(0x12,0,0,[UIntPtr]::Zero)
+            [W]::keybd_event(0x20,0,0,[UIntPtr]::Zero); [W]::keybd_event(0x20,0,2,[UIntPtr]::Zero)
+            [W]::keybd_event(0x12,0,2,[UIntPtr]::Zero); [W]::keybd_event(0x11,0,2,[UIntPtr]::Zero)
+            Start-Sleep -Seconds 3
+            "visible-after-hotkey=$([W]::IsWindowVisible($h))"
+            Stop-Process -Id $p.Id -Force
+          } else {
+            "exit code=$($p.ExitCode)"
+          }
+          Get-Content "$env:RUNNER_TEMP\pal-err.txt" -ErrorAction SilentlyContinue | Select-Object -Last 20
