@@ -1,0 +1,55 @@
+# Tachyon settings
+
+Settings live in `tachyon.toml` next to `sugu.sqlite` (`%LOCALAPPDATA%\uika\tachyon.toml`, or
+`$UIKA_HOME/tachyon.toml`). The file is optional. Every key is optional. The palette compares the
+file's modification time each time it opens and reloads when it changed; no watcher runs while the
+palette is hidden. `tachyon-idx` reads the file when it starts.
+
+An unknown key is reported once on stderr and ignored. A value of the wrong type or a file that is
+not valid TOML stops the command with exit code 2 and names the key.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `hotkey` | string | `"Ctrl+Alt+Space"` | Global hotkey. Modifiers `Ctrl`, `Alt`, `Shift`, `Win`; keys `A`-`Z`, `0`-`9`, `F1`-`F24`, `Space`. At least one modifier. `tachyon hotkey set Ctrl+Shift+K` rewrites this line. |
+| `excludes` | list of strings | `[]` | Glob patterns (`*`, `?`) matched against the entry name and the full path. A match drops the entry and everything below it at index time. |
+| `default_excludes` | bool | `true` | Also drop the shipped list: `$Recycle.Bin`, `System Volume Information`, `\Windows\WinSxS`, `\Windows\Installer`, `node_modules`, `.git`, `\AppData\Local\Temp`. A name matches any path component. An entry starting with `\` matches that run of components anywhere below the volume or walk root. |
+| `show_hidden` | bool | `false` | Show entries with the hidden or system attribute. A query can also say `hidden:yes`. |
+| `roots` | list of strings | `[]` | Folders indexed in walk mode. Fixed NTFS drives use the USN journal without being listed. |
+| `walk_removable` | bool | `false` | Index removable and non-NTFS drives in walk mode when they appear. |
+| `follow_links` | bool | `false` | Follow junctions and symbolic links during a walk. A cycle guard stops loops. |
+| `busy_timeout_ms` | integer | `2000` | How long a database call waits for a lock before exit code 6. |
+| `max_results` | integer | `50` | Results per page, 1 to 1000. |
+| `theme` | `"system"`, `"dark"` or `"light"` | `"system"` | Light or dark face. `system` follows the Windows app theme and uses dark when it cannot be read. |
+| `theme_family` | `"uika"`, `"tachyon"`, `"astra"`, `"pine"` or `"midnight"` | `"uika"` | Colour family. `uika` is the canon (Doloris dark, Sumimi light). `tachyon` takes its colours from Agnes Tachyon. `astra` and `pine` come from Yozora (`pine` pairs with Yozora's `ledger` for light), `midnight` from mh-ticker (paired with `paper`). |
+| `autostart` | bool | `false` | Start the palette hidden at login. The palette applies this value to the `HKCU` Run entry when it starts. `tachyon autostart enable` does the same by hand. |
+
+## Search syntax
+
+| Input | Meaning |
+|---|---|
+| `word` | The name contains `word`. All words must match. Case, accents and Unicode normalization are ignored. |
+| `"two words"` | The name contains the exact phrase. |
+| `-word`, `-"two words"` | The name must not contain it. |
+| `ext:pdf;docx` | Extension is one of the list (files only). |
+| `kind:file`, `kind:dir` | Only files, or only folders. |
+| `src\main`, `src/main` | The full path contains the fragment. |
+| `size:>100mb`, `size:<1kb`, `size:10mb..1gb`, `size:512` | Size range. Units `b`, `kb`, `mb`, `gb`, base 1024. Files whose size is not known yet never match. |
+| `dm:today`, `dm:yesterday` | Modified on that local day. |
+| `dm:week`, `dm:month` | Modified in the last 7 or 30 days, counting today. |
+| `dm:2026`, `dm:2026-10`, `dm:2026-10-03` | Modified in that year, month or day. |
+| `dm:>2026-10-01`, `dm:<2026-10-01` | Modified after the end of that day, or before its start. |
+| `hidden:yes` | Include hidden and system entries for this query. |
+
+A value that does not parse (`size:big`) is treated as an ordinary word. A query with no name word
+(`ext:pdf dm:today`) lists the newest files first.
+
+Words of one or two characters match the start of a name only. Three or more characters match
+anywhere in the name through the trigram index. Acronym matches (`vsc` for `Visual Studio Code`)
+and in-order letter matches (`ktnh` for `kotonoha`) work only against programs, launched items and
+the candidates already fetched, because the trigram index cannot search for them across all names.
+
+## Files next to `sugu.sqlite`
+
+`tachyon-ui.sqlite` holds launch counts, the last 200 queries and pinned results. The palette is its
+only writer. Deleting it loses ranking memory and nothing else. `tachyon wipe --yes` removes it
+together with `sugu.sqlite`.

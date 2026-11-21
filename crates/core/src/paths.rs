@@ -30,6 +30,8 @@ impl PathEnvironment {
 pub struct Paths {
     pub home: PathBuf,
     pub db: PathBuf,
+    /// Palette-owned ledger (launches, history, pins); see `ui_db`.
+    pub ui_db: PathBuf,
     pub config: PathBuf,
     pub logs: PathBuf,
 }
@@ -38,6 +40,7 @@ impl Paths {
     pub fn from_home(home: PathBuf) -> Self {
         Self {
             db: home.join("sugu.sqlite"),
+            ui_db: home.join(crate::ui_db::UI_DB_FILE),
             config: home.join("tachyon.toml"),
             logs: home.join("logs"),
             home,

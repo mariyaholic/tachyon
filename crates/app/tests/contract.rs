@@ -330,6 +330,7 @@ fn next_usn_persisted_after_commit() {
 }
 
 #[test]
+#[cfg(windows)]
 fn walk_skips_reparse_points_by_default() {
     let dir = temp_dir("walk-reparse");
     let db = dir.join("sugu.sqlite");
@@ -366,6 +367,7 @@ fn walk_skips_reparse_points_by_default() {
 }
 
 #[test]
+#[cfg(windows)]
 fn walk_follow_links_detects_cycle() {
     let dir = temp_dir("walk-cycle");
     let db = dir.join("sugu.sqlite");
@@ -660,7 +662,7 @@ fn open_missing_target_is_3() {
 #[test]
 fn hotkey_conflict_is_5_and_names_owner() {
     let mut reg = SimulatedHotkeyRegistrar {
-        taken_by: Some(("Alt+Space".to_string(), "PowerToys Run".to_string())),
+        taken_by: Some(("Ctrl+Alt+Space".to_string(), "PowerToys Run".to_string())),
         registered: Vec::new(),
     };
     let err = reg
