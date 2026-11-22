@@ -10,6 +10,7 @@ use eframe::egui::{
 use tachyon_core::config::{ThemeFamily, ThemeSetting};
 use tachyon_core::query::QueryResultRow;
 use tachyon_core::query_lang;
+use tachyon_core::update::UpdateInstallPhase;
 
 use crate::motion::Motion;
 use crate::palette::{Command, Key as PKey, Mods, PaletteController};
@@ -37,9 +38,12 @@ pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSet
     };
     v.panel_fill = c(theme::active().ground);
     v.window_fill = c(theme::active().panel);
+    v.window_stroke = Stroke::new(1.0_f32, c(theme::active().line));
+    v.popup_shadow = egui::epaint::Shadow::NONE;
     v.extreme_bg_color = c(theme::active().input);
     v.faint_bg_color = c(theme::active().panel);
     v.override_text_color = Some(c(theme::active().text));
+    v.hyperlink_color = c(theme::active().accent);
     v.selection.bg_fill = c(theme::active().accent).gamma_multiply(0.35);
     v.selection.stroke = Stroke::new(1.0_f32, c(theme::active().accent));
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, c(theme::active().line));
@@ -164,14 +168,20 @@ pub fn disable_os_transitions(hwnd: isize) {
 }
 
 pub fn find_window() -> Option<isize> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
     let title: Vec<u16> = super::WINDOW_TITLE
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
     // SAFETY: `title` is NUL-terminated.
     let h = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-    (!h.is_null()).then_some(h as isize)
+    if h.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    // The PID output points to a writable u32.
+    unsafe { GetWindowThreadProcessId(h, &mut pid) };
+    (pid == std::process::id()).then_some(h as isize)
 }
 
 /// Shows the window and takes the foreground from the calling thread. The hotkey and
@@ -182,12 +192,17 @@ pub fn find_window() -> Option<isize> {
 /// Windows-unverified: needs a run on Windows to confirm that a window created hidden shows and
 /// takes focus this way.
 pub fn show_now() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_RESTORE, SW_SHOW};
     let Some(hwnd) = find_window() else { return };
     place_window();
-    // SAFETY: `hwnd` came from FindWindowW a moment ago; a stale handle makes the call fail.
+    // The handle came from FindWindowW and passed the process ID check.
     unsafe {
-        ShowWindow(hwnd as _, SW_SHOW);
+        let command = if IsIconic(hwnd as _) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        ShowWindow(hwnd as _, command);
     }
     crate::focus::acquire_focus(&mut crate::focus::WinFocus, hwnd);
 }
@@ -369,7 +384,11 @@ pub fn draw(
         motion.select(ctl.state.selected, now);
         ui.add_space(6.0);
 
-        let footer_h = 22.0;
+        let footer_h = if ctl.state.available_update.is_some() {
+            46.0
+        } else {
+            22.0
+        };
         let list_h = (ui.available_height() - footer_h).max(60.0);
         let plan = query_lang::parse(&ctl.state.input);
         let mut clicked: Option<(usize, bool)> = None;
@@ -437,13 +456,6 @@ pub fn draw(
                     .color(c(theme::active().muted))
                     .small(),
             );
-            if let Some(avail) = &ctl.state.available_update {
-                ui.label(
-                    egui::RichText::new(format!("v{} available", avail.version))
-                        .color(c(theme::active().accent))
-                        .small(),
-                );
-            }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let mut count = ctl.state.count_text();
                 if ctl.state.sizes_partial {
@@ -457,11 +469,83 @@ pub fn draw(
                 ctx.accesskit_node_builder(r.id, |b| b.set_live(egui::accesskit::Live::Polite));
             });
         });
+        if ctl.state.available_update.is_some() {
+            ui.horizontal(|ui| draw_update_footer(ui, ctl));
+        }
     });
     paint_entrance_edge(ctx, motion.entrance(now));
     if motion.running(now) {
         ctx.request_repaint();
     }
+}
+
+fn draw_update_footer(ui: &mut egui::Ui, ctl: &mut PaletteController) {
+    let Some(avail) = &ctl.state.available_update else {
+        return;
+    };
+    let theme = theme::active();
+    let version = avail.version;
+    let phase = ctl.update_install_phase();
+    let progress = match &phase {
+        UpdateInstallPhase::Downloading => Some("Downloading"),
+        UpdateInstallPhase::Verifying => Some("Verifying"),
+        UpdateInstallPhase::Installing => Some("Installing"),
+        UpdateInstallPhase::Idle | UpdateInstallPhase::Error(_) => None,
+    };
+    if let Some(progress) = progress {
+        ui.label(
+            egui::RichText::new(format!("{progress} v{version}…"))
+                .color(c(theme.accent))
+                .small(),
+        );
+        return;
+    }
+
+    let action = if phase == UpdateInstallPhase::Idle {
+        format!("Update to v{version}")
+    } else {
+        "Retry".into()
+    };
+    if update_button(ui, action, theme.accent).clicked() {
+        ctl.start_one_click_update();
+        ui.ctx().request_repaint();
+    }
+    ui.hyperlink_to(
+        egui::RichText::new("Notes").small(),
+        avail.release_url.as_str(),
+    );
+    if update_button(ui, "x", theme.muted)
+        .on_hover_text("Dismiss update")
+        .clicked()
+    {
+        if let Err(err) = ctl.dismiss_available_update() {
+            ctl.state.notice = Some(err.to_string());
+        }
+        return;
+    }
+    if let UpdateInstallPhase::Error(error) = phase {
+        let detail = error.lines().next().unwrap_or_default();
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!("Update failed ({detail})"))
+                    .color(c(theme.lining))
+                    .small(),
+            )
+            .truncate(),
+        )
+        .on_hover_text(error);
+    }
+}
+
+fn update_button(ui: &mut egui::Ui, label: impl Into<String>, color: Rgb) -> egui::Response {
+    let theme = theme::active();
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).color(c(color)))
+            .small()
+            .fill(c(theme.panel_2))
+            .stroke(Stroke::new(1.0_f32, c(theme.line))),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn drag_out_if_needed(ui: &egui::Ui, resp: &egui::Response, row: &QueryResultRow) {

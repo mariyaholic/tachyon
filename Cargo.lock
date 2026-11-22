@@ -2725,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "clap",
@@ -2743,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -2757,7 +2757,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-idx"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "clap",

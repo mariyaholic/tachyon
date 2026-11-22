@@ -65,3 +65,12 @@
 - Verify: `cargo fmt --all --check` (pass), `cargo clippy --workspace --all-targets --offline -- -D warnings` (pass, 0 warnings), `cargo test --workspace --offline` (pass: 78+24+8+88+54 = 252 passed, 2 ignored nightly benchmarks); `x86_64-pc-windows-gnu` and `iscc` not installed on this host
 - Blockers: none
 
+### launch-upgrade-updater (open)
+- From→To: gemini.tower → orchestrator
+- Done: diagnosed `v1.0.0` terminal-only launch (missing `windows_subsystem = "windows"` plus startup focus-loss auto-hide race); switched `tachyon.exe` to Windows GUI subsystem with CLI-only `AttachConsole(ATTACH_PARENT_PROCESS)`, added `has_focused` focus guard, PID-validated `find_window`, minimized-window restore, and single native `MessageBoxW` for palette startup errors; updated `installer/tachyon.iss` for seamless `v1.0.0 -> v1.0.1` in-place upgrades (`PrepareToInstall` shutdown, removed `AppMutex` blocker, silent relaunch via `skipifnotsilent`, `Check: not WizardSilent` on user preference tasks, `dailyupdate` default); added `daily` update check mode (24 h interval, 1 h error retry), zero-dependency FIPS 180-4 SHA-256 + `SHA256SUMS.txt` verification, WinHTTP one-click verified installer (`Update to vX.Y.Z` palette footer button + `tachyon update --install`), bumped workspace and installer to `1.0.1`, updated `README.md`, `docs/settings.md`, and `docs/state-machines.md`, and ran Flash State-Machine Auditor + `gpt-6.2-astra` Re-Verifier
+- Next: review and merge `fix/launch-upgrade-updater` into `main`, tag `v1.0.1` to trigger `.github/workflows/release.yml`, and verify the `v1.0.0 -> v1.0.1` upgrade and one-click updater on Windows 10/11
+- Files: Cargo.toml, Cargo.lock, installer/tachyon.iss, crates/core/src/{config,ui_db,update}.rs, crates/app/src/{lib,main,palette,update_check}.rs, crates/app/src/integration/mod.rs, crates/app/src/window/{mod,ui}.rs, README.md, docs/{settings,state-machines}.md, WORKSTACK.md
+- Verify: `cargo fmt --all --check` (pass), `cargo clippy --workspace --all-targets --offline -- -D warnings` (pass, 0 warnings), `cargo test --workspace --offline` (pass: 83+2+24+8+98+54 = 269 passed, 2 ignored nightly benchmarks); Windows runtime and `iscc` build run in GitHub Actions release workflow
+- Blockers: none
+
+

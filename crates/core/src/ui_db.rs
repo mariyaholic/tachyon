@@ -25,7 +25,7 @@ use crate::db::map_sqlite_err;
 use crate::exit::{Error, Result};
 use crate::fold;
 use crate::rank::frecency;
-use crate::update::{UpdateState, ERROR_BACKOFF_SECS};
+use crate::update::UpdateState;
 
 pub const UI_DB_FILE: &str = "tachyon-ui.sqlite";
 pub const HISTORY_KEEP: usize = 200;
@@ -285,8 +285,8 @@ impl UiLedger {
         Ok(())
     }
 
-    pub fn record_update_check_error(&self, now: i64) -> Result<()> {
-        let backoff_until = now.saturating_add(ERROR_BACKOFF_SECS);
+    pub fn record_update_check_error(&self, now: i64, backoff_secs: i64) -> Result<()> {
+        let backoff_until = now.saturating_add(backoff_secs);
         self.conn
             .execute(
                 "INSERT INTO ui_update_state (id, backoff_until)
@@ -386,13 +386,17 @@ mod tests {
 
     #[test]
     fn update_state_round_trip() {
+        use crate::update::{DAILY_ERROR_BACKOFF_SECS, ERROR_BACKOFF_SECS};
+
         let l = UiLedger::open_memory().unwrap();
         assert_eq!(l.read_update_state().unwrap(), UpdateState::default());
 
-        l.record_update_check_error(1000).unwrap();
-        let st = l.read_update_state().unwrap();
-        assert_eq!(st.backoff_until, Some(1000 + ERROR_BACKOFF_SECS));
-        assert_eq!(st.last_checked_at, None);
+        for backoff in [ERROR_BACKOFF_SECS, DAILY_ERROR_BACKOFF_SECS] {
+            l.record_update_check_error(1000, backoff).unwrap();
+            let st = l.read_update_state().unwrap();
+            assert_eq!(st.backoff_until, Some(1000 + backoff));
+            assert_eq!(st.last_checked_at, None);
+        }
 
         l.record_update_check_success(
             2000,

@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #endif
 
 [Setup]
@@ -24,7 +24,6 @@ OutputBaseFilename=tachyon-{#MyAppVersion}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-AppMutex=Local\TachyonPaletteInstance
 
 [Files]
 Source: "..\target\release\tachyon.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -41,17 +40,18 @@ Name: "autostart"; Description: "Start Tachyon hidden at sign-in"; Flags: checke
 Name: "service"; Description: "Install NTFS change-journal service (fast indexing, requires admin)"; Check: IsAdminInstallMode; Flags: checkedonce
 Name: "contextmenu"; Description: "Add 'Search with Tachyon' to folder right-click menu"; Flags: unchecked
 Name: "defaultapp"; Description: "Register Tachyon in Windows Default Apps (search-ms:)"; Flags: unchecked
-Name: "weeklyupdate"; Description: "Check for updates weekly (single HEAD request, zero background polling)"; Flags: unchecked
+Name: "dailyupdate"; Description: "Check for updates daily (single HEAD request, zero background polling)"; Flags: checkedonce
 
 [Run]
-Filename: "{app}\tachyon.exe"; Parameters: "autostart enable"; Tasks: autostart; Flags: runhidden waituntilterminated runasoriginaluser
-Filename: "{app}\tachyon.exe"; Parameters: "integration context-menu enable"; Tasks: contextmenu; Flags: runhidden waituntilterminated runasoriginaluser
-Filename: "{app}\tachyon.exe"; Parameters: "integration default-app enable"; Tasks: defaultapp; Flags: runhidden waituntilterminated runasoriginaluser
+Filename: "{app}\tachyon.exe"; Parameters: "autostart enable"; Tasks: autostart; Check: not WizardSilent; Flags: runhidden waituntilterminated runasoriginaluser
+Filename: "{app}\tachyon.exe"; Parameters: "integration context-menu enable"; Tasks: contextmenu; Check: not WizardSilent; Flags: runhidden waituntilterminated runasoriginaluser
+Filename: "{app}\tachyon.exe"; Parameters: "integration default-app enable"; Tasks: defaultapp; Check: not WizardSilent; Flags: runhidden waituntilterminated runasoriginaluser
 Filename: "{app}\tachyon.exe"; Parameters: "service remove"; Tasks: service; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
 Filename: "{app}\tachyon.exe"; Parameters: "service install"; Tasks: service; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
 Filename: "{app}\tachyon.exe"; Parameters: "service start"; Tasks: service; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
-Filename: "{app}\tachyon.exe"; Parameters: "update --set-policy weekly"; Tasks: weeklyupdate; Flags: runhidden waituntilterminated runasoriginaluser
+Filename: "{app}\tachyon.exe"; Parameters: "update --set-policy daily"; Tasks: dailyupdate; Check: not WizardSilent; Flags: runhidden waituntilterminated runasoriginaluser
 Filename: "{app}\tachyon.exe"; Description: "Launch Tachyon"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\tachyon.exe"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{app}\tachyon.exe"; Parameters: "autostart disable"; Flags: runhidden waituntilterminated; RunOnceId: "DisableAutostart"
@@ -72,6 +72,13 @@ begin
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM tachyon-idx.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM tachyon.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopRunningTachyon();
+  Sleep(300);
+  Result := '';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

@@ -99,7 +99,7 @@ pub fn write_launch_handoff(home: &Path, handoff: &LaunchHandoff) -> Result<()> 
         context: "serialize launch handoff",
         source: std::io::Error::other(e.to_string()),
     })?;
-    let tmp = home.join(format!("{LAUNCH_HANDOFF_FILE}.tmp"));
+    let tmp = home.join(format!("{LAUNCH_HANDOFF_FILE}.{}.tmp", std::process::id()));
     std::fs::write(&tmp, json).map_err(|source| Error::Io {
         context: "write temporary launch handoff",
         source,
@@ -237,6 +237,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tachyon-handoff-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let shared_tmp = dir.join(format!("{LAUNCH_HANDOFF_FILE}.tmp"));
+        std::fs::write(&shared_tmp, "untouched").unwrap();
 
         let h = LaunchHandoff {
             scope: Some(r"C:\Users\maria".to_string()),
@@ -255,7 +257,10 @@ mod tests {
         assert!(handoff_path(&dir).exists());
         write_launch_handoff(&dir, &LaunchHandoff::default()).unwrap();
         assert!(!handoff_path(&dir).exists());
-        assert!(!dir.join(format!("{LAUNCH_HANDOFF_FILE}.tmp")).exists());
+        assert_eq!(std::fs::read_to_string(shared_tmp).unwrap(), "untouched");
+        assert!(!dir
+            .join(format!("{LAUNCH_HANDOFF_FILE}.{}.tmp", std::process::id()))
+            .exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

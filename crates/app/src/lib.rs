@@ -30,6 +30,7 @@ use tachyon_core::exit::{Error, Exit, Result};
 use tachyon_core::paths::{PathEnvironment, Paths};
 use tachyon_core::probe::{build_probe_doc, status_probe_exit};
 use tachyon_core::query::{query_with, QueryContext, QueryFilter, QueryResponse, SortKey};
+use tachyon_core::update::UpdateInstallPhase;
 use tachyon_idx::service::ServiceAction;
 use tachyon_idx::usn::{probe_volume_usn, validate_usn_filesystem};
 use tachyon_idx::walk::{walk_directory, WalkOptions};
@@ -45,6 +46,9 @@ pub struct Cli {
     pub probe: bool,
     #[arg(long)]
     pub status: bool,
+    /// Use this directory for Tachyon data and settings
+    #[arg(long, value_name = "DIR")]
+    pub home: Option<PathBuf>,
     /// Start the palette hidden (used by the autostart entry)
     #[arg(long)]
     pub background: bool,
@@ -56,6 +60,12 @@ pub struct Cli {
     pub uri: Option<String>,
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+impl Cli {
+    pub fn is_palette_launch(&self) -> bool {
+        self.command.is_none() && !self.probe && !self.status
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -159,18 +169,21 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Check for a newer release or configure weekly update checks
+    /// Check for updates, install the latest release, or configure automatic checks
     Update {
         /// Run a single HEAD check against GitHub Releases (default)
         #[arg(long)]
         check: bool,
+        /// Check for and install a newer release on Windows
+        #[arg(long, conflicts_with = "dismiss")]
+        install: bool,
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
         /// Dismiss the currently known newer version notice
         #[arg(long)]
         dismiss: bool,
-        /// Set automatic check policy in tachyon.toml (off|weekly)
+        /// Set automatic check policy in tachyon.toml (off, daily, or weekly)
         #[arg(long, value_name = "POLICY")]
         set_policy: Option<String>,
     },
@@ -235,18 +248,51 @@ pub fn wipe_database(db_path: &Path, yes: bool) -> Result<WipeReport> {
 }
 
 pub fn run(cli: Cli) -> i32 {
+    run_with_error_dialog(cli, show_palette_error)
+}
+
+fn run_with_error_dialog(cli: Cli, show_dialog: impl FnOnce(&Error)) -> i32 {
+    let palette_launch = cli.is_palette_launch();
     match dispatch(cli) {
         Ok(exit) => exit.code(),
         Err(err) => {
+            if palette_launch {
+                show_dialog(&err);
+            }
             eprintln!("tachyon: {err}");
             err.exit().code()
         }
     }
 }
 
+#[cfg(windows)]
+fn show_palette_error(error: &Error) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let message: Vec<u16> = error
+        .to_string()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // Both strings end in NUL, and the dialog can run without a parent window.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            windows_sys::w!("Tachyon"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_palette_error(_: &Error) {}
+
 fn dispatch(cli: Cli) -> Result<Exit> {
-    let env = PathEnvironment::capture();
-    let paths = Paths::resolve(&env)?;
+    let paths = match cli.home {
+        Some(home) => Paths::from_home(home),
+        None => Paths::resolve(&PathEnvironment::capture())?,
+    };
     paths.ensure_dirs()?;
     if let Some(Command::Integration { target, action }) = &cli.command {
         let t = integration::IntegrationTarget::parse(target).ok_or_else(|| {
@@ -558,10 +604,11 @@ fn dispatch(cli: Cli) -> Result<Exit> {
         Command::Probe { json } => run_probe(&paths, &cfg, json || true),
         Command::Update {
             check,
+            install,
             json,
             dismiss,
             set_policy,
-        } => run_update(&paths, &cfg, check, json, dismiss, set_policy),
+        } => run_update(&paths, &cfg, check, install, json, dismiss, set_policy),
         Command::Integration { target, action } => {
             let t = integration::IntegrationTarget::parse(&target).ok_or_else(|| {
                 Error::Cli(format!(
@@ -756,6 +803,7 @@ fn run_update(
     paths: &Paths,
     cfg: &Config,
     check: bool,
+    install: bool,
     json: bool,
     dismiss: bool,
     set_policy: Option<String>,
@@ -764,12 +812,12 @@ fn run_update(
     if let Some(raw_policy) = set_policy {
         let mode = tachyon_core::update::UpdateCheckMode::parse(&raw_policy).ok_or_else(|| {
             Error::Cli(format!(
-                "unknown update policy '{raw_policy}' (off or weekly)"
+                "unknown update policy '{raw_policy}' (off, daily, or weekly)"
             ))
         })?;
         tachyon_core::config::write_string_key(&paths.config, "update_check", mode.as_str())?;
         effective_policy = mode;
-        if !check && !dismiss {
+        if !check && !install && !dismiss {
             if json {
                 println!(
                     "{}",
@@ -800,18 +848,36 @@ fn run_update(
     if check || !dismiss {
         let outcome = update_check::run_manual_check(&paths.ui_db)?;
         if !dismiss {
+            let installer_launched = install && outcome.latest > outcome.current;
+            if installer_launched {
+                let version = outcome.latest;
+                update_check::install_update(version, |phase| {
+                    let action = match phase {
+                        UpdateInstallPhase::Downloading => "Downloading",
+                        UpdateInstallPhase::Verifying => "Verifying",
+                        UpdateInstallPhase::Installing => "Installing",
+                        UpdateInstallPhase::Idle | UpdateInstallPhase::Error(_) => return,
+                    };
+                    eprintln!("{action} v{version}…");
+                })?;
+            }
             if json {
+                let mut payload = serde_json::json!({
+                    "current": outcome.current.to_string(),
+                    "latest": outcome.latest.to_string(),
+                    "update_available": outcome.available.is_some() || installer_launched,
+                    "release_url": outcome.release_url,
+                    "policy": effective_policy.as_str(),
+                });
+                if install {
+                    payload["installer_launched"] = serde_json::json!(installer_launched);
+                }
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "current": outcome.current.to_string(),
-                        "latest": outcome.latest.to_string(),
-                        "update_available": outcome.available.is_some(),
-                        "release_url": outcome.release_url,
-                        "policy": effective_policy.as_str(),
-                    }))
-                    .unwrap_or_default()
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
                 );
+            } else if installer_launched {
+                println!("Launched installer for v{}", outcome.latest);
             } else if let Some(avail) = outcome.available {
                 println!(
                     "update available: v{} (current v{}) - {}",
@@ -894,6 +960,35 @@ mod tests {
     fn sort_names_parse() {
         assert_eq!(parse_sort("SIZE").unwrap(), SortKey::Size);
         assert!(parse_sort("x").is_err());
+    }
+
+    #[test]
+    fn malformed_config_requests_one_dialog_for_palette_launches() {
+        use std::ffi::OsStr;
+
+        let dir = std::env::temp_dir().join(format!("tachyon-bad-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tachyon.toml"), "autostart = [").unwrap();
+
+        for (args, expected_dialogs) in [
+            (&["--background"][..], 1),
+            (&["--probe"][..], 0),
+            (&["--status"][..], 0),
+            (&["status"][..], 0),
+        ] {
+            let argv = [OsStr::new("tachyon"), OsStr::new("--home"), dir.as_os_str()];
+            let cli =
+                Cli::try_parse_from(argv.into_iter().chain(args.iter().map(OsStr::new))).unwrap();
+            let mut dialogs = Vec::new();
+            let code = run_with_error_dialog(cli, |error| dialogs.push(error.to_string()));
+            assert_eq!(code, Exit::Cli.code(), "{args:?}");
+            assert_eq!(dialogs.len(), expected_dialogs, "{args:?}");
+            assert!(dialogs
+                .iter()
+                .all(|msg| msg.starts_with("cli: invalid config")));
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
