@@ -22,6 +22,7 @@ not valid TOML stops the command with exit code 2 and names the key.
 | `theme` | `"system"`, `"dark"` or `"light"` | `"system"` | Light or dark face. `system` follows the Windows app theme and uses dark when it cannot be read. |
 | `theme_family` | `"uika"`, `"tachyon"`, `"astra"`, `"pine"` or `"midnight"` | `"uika"` | Colour family. `uika` is the canon (Doloris dark, Sumimi light). `tachyon` takes its colours from Agnes Tachyon. `astra` and `pine` come from Yozora (`pine` pairs with Yozora's `ledger` for light), `midnight` from mh-ticker (paired with `paper`). |
 | `autostart` | bool | `false` | Start the palette hidden at login. The palette applies this value to the `HKCU` Run entry when it starts. `tachyon autostart enable` does the same by hand. |
+| `update_check` | `"off"` or `"weekly"` | `"off"` | Opt-in release check. `"off"` makes no network requests. `"weekly"` runs at most one HTTPS `HEAD` check every 7 days when the palette opens, with a 24-hour backoff on network errors. `tachyon update --set-policy weekly` rewrites this key. |
 
 ## Search syntax
 
@@ -50,6 +51,8 @@ the candidates already fetched, because the trigram index cannot search for them
 
 ## Files next to `sugu.sqlite`
 
-`tachyon-ui.sqlite` holds launch counts, the last 200 queries and pinned results. The palette is its
-only writer. Deleting it loses ranking memory and nothing else. `tachyon wipe --yes` removes it
-together with `sugu.sqlite`.
+`tachyon-ui.sqlite` holds launch counts, the last 200 queries, pinned results, and
+the last update check timestamp, latest version tag, error backoff timestamp,
+and dismissed version. The palette is its only writer. Deleting it loses ranking
+memory and update check state, and nothing else. `tachyon wipe --yes` removes
+it together with `sugu.sqlite`.

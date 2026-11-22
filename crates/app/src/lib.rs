@@ -13,6 +13,7 @@ pub mod shell;
 pub mod text;
 pub mod theme;
 pub mod tray;
+pub mod update_check;
 #[cfg(windows)]
 pub mod window;
 
@@ -150,6 +151,21 @@ pub enum Command {
     Probe {
         #[arg(long)]
         json: bool,
+    },
+    /// Check for a newer release or configure weekly update checks
+    Update {
+        /// Run a single HEAD check against GitHub Releases (default)
+        #[arg(long)]
+        check: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Dismiss the currently known newer version notice
+        #[arg(long)]
+        dismiss: bool,
+        /// Set automatic check policy in tachyon.toml (off|weekly)
+        #[arg(long, value_name = "POLICY")]
+        set_policy: Option<String>,
     },
 }
 
@@ -494,10 +510,26 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                     "unknown autostart action '{action}' (enable, disable or status)"
                 ))
             })?;
-            println!("{}", autostart::run_platform(act)?);
+            let msg = autostart::run_platform(act)?;
+            match act {
+                autostart::AutostartAction::Enable => {
+                    tachyon_core::config::write_bool_key(&paths.config, "autostart", true)?;
+                }
+                autostart::AutostartAction::Disable => {
+                    tachyon_core::config::write_bool_key(&paths.config, "autostart", false)?;
+                }
+                autostart::AutostartAction::Status => {}
+            }
+            println!("{msg}");
             Ok(Exit::Ok)
         }
         Command::Probe { json } => run_probe(&paths, &cfg, json || true),
+        Command::Update {
+            check,
+            json,
+            dismiss,
+            set_policy,
+        } => run_update(&paths, &cfg, check, json, dismiss, set_policy),
     }
 }
 
@@ -633,6 +665,133 @@ fn run_probe(paths: &Paths, cfg: &Config, json: bool) -> Result<Exit> {
         );
     }
     Ok(exit)
+}
+
+fn run_update(
+    paths: &Paths,
+    cfg: &Config,
+    check: bool,
+    json: bool,
+    dismiss: bool,
+    set_policy: Option<String>,
+) -> Result<Exit> {
+    let mut effective_policy = cfg.update_check;
+    if let Some(raw_policy) = set_policy {
+        let mode = tachyon_core::update::UpdateCheckMode::parse(&raw_policy).ok_or_else(|| {
+            Error::Cli(format!(
+                "unknown update policy '{raw_policy}' (off or weekly)"
+            ))
+        })?;
+        tachyon_core::config::write_string_key(&paths.config, "update_check", mode.as_str())?;
+        effective_policy = mode;
+        if !check && !dismiss {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "policy": mode.as_str(),
+                        "config": paths.config.display().to_string(),
+                    })
+                );
+            } else {
+                println!(
+                    "update_check set to {} in {}",
+                    mode.as_str(),
+                    paths.config.display()
+                );
+            }
+            return Ok(Exit::Ok);
+        }
+        if !json {
+            println!(
+                "update_check set to {} in {}",
+                mode.as_str(),
+                paths.config.display()
+            );
+        }
+    }
+
+    let mut check_outcome = None;
+    if check || !dismiss {
+        let outcome = update_check::run_manual_check(&paths.ui_db)?;
+        if !dismiss {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "current": outcome.current.to_string(),
+                        "latest": outcome.latest.to_string(),
+                        "update_available": outcome.available.is_some(),
+                        "release_url": outcome.release_url,
+                        "policy": effective_policy.as_str(),
+                    }))
+                    .unwrap_or_default()
+                );
+            } else if let Some(avail) = outcome.available {
+                println!(
+                    "update available: v{} (current v{}) - {}",
+                    avail.version, outcome.current, avail.release_url
+                );
+            } else if outcome.latest > outcome.current {
+                println!(
+                    "v{} is available (current v{}, dismissed) - {}",
+                    outcome.latest, outcome.current, outcome.release_url
+                );
+            } else {
+                println!("tachyon v{} is up to date", outcome.current);
+            }
+            return Ok(Exit::Ok);
+        }
+        check_outcome = Some(outcome);
+    }
+
+    if dismiss {
+        let ledger = tachyon_core::ui_db::UiLedger::open(&paths.ui_db)?;
+        let st = ledger.read_update_state()?;
+        let current = tachyon_core::update::current_version();
+        let dismissed = match tachyon_core::update::available_update(current, &st) {
+            Some(avail) => {
+                let ver = avail.version.to_string();
+                ledger.dismiss_update_version(&ver)?;
+                Some(ver)
+            }
+            None => None,
+        };
+        if json {
+            let mut payload = serde_json::json!({
+                "dismissed": dismissed,
+                "policy": effective_policy.as_str(),
+            });
+            if let Some(outcome) = check_outcome {
+                payload["current"] = serde_json::json!(outcome.current.to_string());
+                payload["latest"] = serde_json::json!(outcome.latest.to_string());
+                payload["update_available"] = serde_json::json!(false);
+                payload["release_url"] = serde_json::json!(outcome.release_url);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+        } else {
+            if let Some(outcome) = check_outcome {
+                if outcome.latest > outcome.current {
+                    println!(
+                        "latest release: v{} (current v{}) - {}",
+                        outcome.latest, outcome.current, outcome.release_url
+                    );
+                } else {
+                    println!("tachyon v{} is up to date", outcome.current);
+                }
+            }
+            if let Some(ver) = dismissed {
+                println!("dismissed update notice for v{ver}");
+            } else {
+                println!("no pending update notice to dismiss");
+            }
+        }
+    }
+
+    Ok(Exit::Ok)
 }
 
 #[cfg(test)]

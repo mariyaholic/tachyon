@@ -17,6 +17,7 @@ use tachyon_core::programs::{load_programs, roots as program_roots, ProgramEnv, 
 use tachyon_core::query::{query_with, QueryContext, QueryFilter, QueryResponse, QueryResultRow};
 use tachyon_core::refresh::{self, index_mark, IndexMark};
 use tachyon_core::ui_db::{query_key, UiLedger, LAUNCH_CANDIDATES};
+use tachyon_core::update::{available_update, current_version, AvailableUpdate};
 use tachyon_idx::service::ServiceState;
 
 use crate::actions::{execute_verb, Verb};
@@ -202,6 +203,7 @@ pub struct PaletteState {
     history_cursor: Option<usize>,
     pub status: IndexerStatus,
     pub notice: Option<String>,
+    pub available_update: Option<AvailableUpdate>,
 }
 
 impl Default for PaletteState {
@@ -223,6 +225,7 @@ impl Default for PaletteState {
                 offline: 0,
             },
             notice: None,
+            available_update: None,
         }
     }
 }
@@ -451,6 +454,12 @@ impl PaletteController {
             .unwrap_or_default();
         if let Some(l) = &self.ledger {
             self.state.history = l.history(200).unwrap_or_default();
+            self.state.available_update = l
+                .read_update_state()
+                .ok()
+                .and_then(|st| available_update(current_version(), &st));
+        } else {
+            self.state.available_update = None;
         }
         match &self.conn {
             Some(c) => {
@@ -1068,6 +1077,37 @@ mod tests {
                 reason: "nothing is indexed yet".into(),
             }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_show_loads_cached_update_availability() {
+        let dir = std::env::temp_dir().join(format!("tachyon-pal-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::from_home(dir.clone());
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut c = PaletteController::new(paths, cfg, ProgramEnv::default());
+        c.ledger
+            .as_ref()
+            .unwrap()
+            .record_update_check_success(
+                100,
+                "99.0.0",
+                "https://github.com/mariyaholic/tachyon/releases/tag/v99.0.0",
+            )
+            .unwrap();
+        c.on_show();
+        let avail = c.state.available_update.as_ref().unwrap();
+        assert_eq!(avail.version.to_string(), "99.0.0");
+
+        c.ledger
+            .as_ref()
+            .unwrap()
+            .dismiss_update_version("100.0.0")
+            .unwrap();
+        c.on_show();
+        assert!(c.state.available_update.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
