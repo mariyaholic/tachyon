@@ -7,50 +7,118 @@ _made by [maria](https://github.com/mariyaholic)_
 I made Tachyon to index file names on your drives and find them as you type.
 It is a small thing and I'm fond of it. The index keeps itself current from
 the NTFS change journal, and substring search runs on SQLite FTS5 trigrams.
-M0 indexes names only, not file contents. It has no network code.
-
-Atlas card `mh-sugu-001`, suite Sugu.
+It indexes names only, not file contents, and has no network code.
 
 ## Layout
 
 | Crate | Binary | Job |
 |---|---|---|
-| `crates/core` | none | types, ranking, database, paths; no Windows-only code |
-| `crates/idx` | `tachyon-idx` | the indexer; the only part that opens a volume handle |
-| `crates/app` | `tachyon` | queries, open/reveal verbs, hotkey, tray, palette model |
+| `crates/core` | none | query parser, ranking, config, `why`, SQLite store, no Windows-only code |
+| `crates/idx` | `tachyon-idx` | live USN journal reader, directory-walk indexer, Windows service host |
+| `crates/app` | `tachyon` | CLI verbs, global hotkey, eframe/egui palette window, theme palettes |
+
+## Palette window
+
+Running `tachyon.exe` with no arguments opens the palette window right away and
+re-opens it on `Ctrl+Alt+Space` (or on a second launch of `tachyon.exe`). Pass
+`--background` to start hidden (used by `tachyon autostart enable`).
+
+The palette uses `eframe`/`egui` on Windows and paints from
+[`crates/app/src/theme.rs`](crates/app/src/theme.rs) in five families (`uika`,
+`tachyon`, `astra`, `pine`, `midnight`), each with a dark and light face
+controlled by `theme` (`system`, `dark`, or `light`) in `tachyon.toml`.
+The palette text face embeds Archivo Regular (`crates/app/assets/fonts/`,
+SIL Open Font License 1.1) with Segoe UI and Meiryo fallbacks.
+
+Notice what is not wired yet: `tachyon.exe` does not show a system tray icon,
+and the icon files under `crates/app/assets/icons/` (`tachyon.ico`,
+`tachyon.png`, `tachyon.svg`) are not embedded into the window or executable yet.
+Off Windows, `tachyon` without a subcommand exits with code `5` (unsupported),
+while the CLI subcommands work on Linux too.
 
 ## Quickstart
 
 ```powershell
 cargo build --release
-.\target\release\tachyon.exe --help
-.\target\release\tachyon.exe --status
-.\target\release\tachyon.exe --probe
+.\target\release\tachyon.exe index --volume C
+.\target\release\tachyon.exe query notepad
+.\target\release\tachyon.exe status
+.\target\release\tachyon.exe probe --json
 ```
 
-## Status
+For continuous updates on NTFS volumes, install and start the per-machine
+indexer service once from an elevated prompt, or run `tachyon-idx.exe run` in
+a console:
 
-M0. Indexing and queries work from the command line. The palette window is
-not drawn yet: `crates/app/src/palette.rs` holds its model, and
-`crates/app/src/theme.rs` holds the canon colours and fonts it must paint
-with. Every budget in the spec is a target with a measuring method, not a
-measurement.
+```powershell
+.\target\release\tachyon.exe service install
+.\target\release\tachyon.exe service start
+```
+
+Non-NTFS drives, network shares, and explicit folders use walk mode (`index --walk <DIR>` or `roots` in `tachyon.toml`).
+
+## Search and ranking
+
+Queries fold case, accents, and Unicode normalization (`NFC`):
+
+- `word` and `"exact phrase"` match file names; `-word` and `-"phrase"` exclude them.
+- `ext:pdf;docx` filters by extension; `kind:file` and `kind:dir` filter by type.
+- Tokens with `\` or `/` (such as `src\main` or `src/main`) match against the full path.
+- `size:>100mb`, `size:<1kb`, `size:10mb..1gb`, `size:512` filter by size (base 1024).
+- `dm:today`, `dm:yesterday`, `dm:week`, `dm:month`, `dm:2026`, `dm:2026-10`, `dm:>2026-10-01`, `dm:<2026-10-01` filter by modified date (local time).
+- `hidden:yes` includes hidden and system entries.
+
+Results rank deterministically by per-query pins (stored with launch counts and
+the last 200 queries in `tachyon-ui.sqlite`), match tier (`Exact`, `Prefix`,
+`WordStart`, `Acronym`, `Substring`, `Subsequence`), program boost on short
+queries, frecency, shorter path, and newer modified time. Run `tachyon why <path>`
+to see why a path is or is not findable.
+
+## Exit codes
+
+| Code | Name | Meaning |
+|---|---|---|
+| `0` | `Ok` | Command succeeded (`tachyon query ""` and `tachyon why` on a findable path) |
+| `1` | `Io` | Filesystem or SQLite error |
+| `2` | `Cli` | Invalid arguments or bad config value |
+| `3` | `NotFound` | Missing target (`open`/`reveal`/etc.) or `why` path not findable |
+| `4` | `Refused` | Permission or volume mode refused (for example USN on exFAT) |
+| `5` | `Unsupported` | Feature unavailable on this OS or hotkey conflict |
+| `6` | `Busy` | Database lock timeout or second indexer running |
+| `7` | `NoMatch` | `tachyon query` ran cleanly and found no matching files |
 
 ## Build and test
 
 ```powershell
 cargo fmt --all --check
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## Spec
+On Linux, `scripts/wine-check.sh` cross-compiles and runs the Windows test
+suite under Wine (excluding two NTFS junction tests that Wine's `mklink /J`
+does not create).
 
-[`docs/spec-m0.md`](docs/spec-m0.md) is the M0 build contract. Its links to
-the app atlas point into the `mariyaholic` repo, where the atlas lives.
+## Verification status
+
+Core indexing, query parsing, ranking, config, `why`, and the palette state
+model pass unit and contract tests on Linux and under Wine smoke runs. Real
+Windows hardware is still needed to verify live USN journal reads and wrap
+recovery, `LocalSystem` service execution, `Ctrl+Alt+Space` global hotkey
+delivery, palette animation timing and DWM transition flags, NTFS junction
+tests, and the 30 MB palette / 8 s 1M-name / 20 ms query targets.
+
+## Docs
+
+- [`docs/spec-m0.md`](docs/spec-m0.md) — M0 architecture and build contract
+- [`docs/settings.md`](docs/settings.md) — `tachyon.toml` keys and query syntax
+- [`docs/architecture-baseline.md`](docs/architecture-baseline.md) — module map and design decisions
+- [`docs/design-system.md`](docs/design-system.md) — brand, voice, and palette tokens
+- [`docs/state-machines.md`](docs/state-machines.md) — volume, indexer, and UI state machines
 
 ## License
 
-MIT
+MIT — see [`LICENSE`](LICENSE). Embedded palette font Archivo Regular is
+licensed under the SIL Open Font License 1.1 (`crates/app/assets/fonts/OFL.txt`).
 
 Thank you for reading. ♡

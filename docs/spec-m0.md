@@ -208,10 +208,10 @@ see the exposure; `tachyon wipe` deletes the DB and explains what that costs (a 
 
 | Invocation | Behaviour |
 |---|---|
-| `tachyon query TEXT [--limit N] [--kind file\|dir] [--root PATH] [--json]` | ranked results to stdout; `--json` is one array; empty result is exit 0 |
+| `tachyon query TEXT [--limit N] [--kind file\|dir] [--root PATH] [--json]` | ranked results to stdout; `--json` is one array; no matches is exit 7 (empty TEXT is exit 0) |
 | `tachyon open ID` / `tachyon reveal ID` | hand the path to the shell (`ShellExecuteW` / `explorer /select,`); a missing target is exit 3 |
 | `tachyon status [--json]` | modes, volumes, row counts, DB bytes, last USN, staleness, hotkey state |
-| `tachyon index [--volume C] [--walk DIR] [--rebuild] [--once] [--limit N]` | run the indexer in the foreground; `--once` exits after one pass |
+| `tachyon index [--volume C] [--walk DIR] [--rebuild] [--once] [--limit N]` | run the indexer in the foreground; `--once` exits after one pass; `--volume` takes `C`, `C:` or `C:\`, and a volume with no change journal is exit 4 |
 | `tachyon service install\|remove\|start\|stop` | Windows only; install/remove the per-machine indexer service |
 | `tachyon wipe [--yes]` | delete the DB; refuses without `--yes` (exit 2) |
 | `tachyon probe [--json]` | probe document (§5.2) |
@@ -219,13 +219,14 @@ see the exposure; `tachyon wipe` deletes the DB and explains what that costs (a 
 
 | Code | Name | Means |
 |---|---|---|
-| 0 | `Ok` | success, including no results |
+| 0 | `Ok` | success |
 | 1 | `Io` | DB, path or shell failure |
 | 2 | `Cli` | bad arguments, missing `--yes`, unknown volume |
 | 3 | `NotFound` | the selected result no longer exists (index raced the filesystem) |
 | 4 | `Refused` | operation blocked: non-NTFS volume asked for `usn`, exclusion would empty the index |
 | 5 | `Unsupported` | not Windows, service control unavailable, hotkey taken by another app |
 | 6 | `Busy` | another indexer holds the write lock (only one writer, ever) |
+| 7 | `NoMatch` | **not an error.** `tachyon query` ran and found nothing. Only `query` returns it. grep uses 1 for this; 1 is `Io` here, so it takes the next free code (owner decision, 2026-11-18) |
 
 The palette and the indexer are separate processes on purpose: a modal palette that blocks on a
 1M-record scan is the failure mode of every launcher that ships a single binary.
@@ -276,7 +277,7 @@ dir on NTFS, indexed, queried with the 200-query set, then dropped. CI runs it n
 | Point | Level | Requirement | Status |
 |---|---|---|---|
 | Resident member | L2 | one process, one hotkey, reads/writes only `sugu.sqlite` | M0 |
-| Shared hotkey owner | L2 | `kern-hotkeys` registers `Alt+Space`; conflict is `Unsupported` (5) with the owner named | M0 |
+| Shared hotkey owner | L2 | `kern-hotkeys` registers `Ctrl+Alt+Space`; conflict is `Unsupported` (5) with the owner named | M0 |
 | Palette as suite window | L3 candidate | every member registers palette verbs; Tachyon is the host | H3, and the registry's stated L3 |
 | Tewaza verbs | L3 | `b64 this` runs in-process, not via a shell-out | H3 |
 | Nozoku preview | L2 | space-bar preview calls Nozoku's library, not its window | H2 |
@@ -300,6 +301,10 @@ Everything's install).
 **H2 — 2027-07-31.** Opt-in content index (`tachyon_content`, per-folder opt-in, extension allowlist,
 16 KB per file, 2 GB cap, no PDFs, no OCR); space-bar preview through Nozoku's library; search-as-you-
 type across content and names with a visible "content" badge.
+*Cloud placeholders (F28):* the content index and the preview skip every file for which
+`attrs::is_cloud_placeholder(attrs)` is true (`FILE_ATTRIBUTE_OFFLINE`, `RECALL_ON_OPEN` or
+`RECALL_ON_DATA_ACCESS`), so indexing never triggers a OneDrive or Dropbox download. Their names stay
+searchable; the palette marks them with a cloud label.
 *Kill:* if content indexing puts idle CPU above 1% or DB growth above 2 GB on the reference corpus,
 content stays an explicit `tachyon index --content` run with no background mode — the resident
 promise outranks the feature.
@@ -370,10 +375,18 @@ Non-Windows builds compile `crates/core` and the CLI's query/status paths and re
 
 ## 10. Open questions (Tachyon only)
 
-1. Default hotkey `Alt+Space` (conflicts with the window menu on some layouts) or `Ctrl+Alt+Space`?
-2. Is the indexer service `LocalSystem` or a per-user task? M0 assumes per-machine service with the DB
-   ACL'd to the installing user, which is awkward for multi-user machines.
-3. Should `tachyon query` read a stale index (fast, wrong) or trigger an incremental pass first (slow,
-   right)? M0 reads and prints `"stale": true` in `--json`.
-4. Do walk-mode synthetic ids need to survive a volume serial change (USB drives), or is a rebuild on
-   serial mismatch acceptable?
+Answered by the owner on 2026-11-18.
+
+1. **Default hotkey.** `Ctrl+Alt+Space`. `Alt+Space` opens the window menu on some layouts.
+2. **Service account.** One `LocalSystem` service per machine, with the database ACL'd to the
+   installing user, stays for now. If shared machines need it later, the per-user form is: a
+   scheduled task per user at logon runs `tachyon-idx` with that user's token, writes a
+   `sugu.sqlite` under that user's profile, and walks or reads the journal only where the user
+   can list. The journal read needs `SeManageVolumePrivilege`, so that form keeps a small
+   elevated helper that hands out the raw records, or falls back to walk mode.
+3. **Stale reads.** `tachyon query` answers at once from the index and prints `"stale": true`.
+   It then asks the indexer to catch up (`crates/core/src/refresh.rs`). The palette shows the
+   stale answer, and when the indexer moves, runs the same query again in place, keeping the
+   selection.
+4. **Walk ids across a serial change.** A rebuild on serial mismatch is accepted
+   (`docs/architecture-baseline.md` §2).

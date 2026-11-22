@@ -1,7 +1,51 @@
 # WORKSTACK
 
 ## Threads
-- (none open)
+
+### backlog-f01-f29 (open)
+- From→To: claude.impl → claude.tower
+- Done: F01-F29 implemented per `docs/architecture-baseline.md`; R01-R09 untouched; no migration, no light colours; deviations are listed in the baseline's "## Deviations"; settings and search syntax in `docs/settings.md`
+- Next: review; then a state-machine record and debug pass; a Windows run of the compile-checked parts; owner decisions on D1 and D4
+- Files: crates/core (fold, attrs, excludes, config, query_lang, query, rank, access, programs, ui_db, why), crates/idx (volumes, usn_live, initial, stat_pass, supervisor, migrate, service host, walk_subtree), crates/app (actions, shell, scope, text, palette, placement, focus, hotkey, autostart, window/), docs/settings.md, docs/spec-m0.md §7 H2
+- Verify: fmt --check; clippy -D warnings on host and x86_64-pc-windows-gnu; cargo test --workspace (all pass on Linux). Compile-checked only (need a Windows run): live USN reader and `DeviceIoControl` calls, volume discovery, `CancelSynchronousIo` shutdown, service host (`service-run`), SCM state query, `FindFirstFileExW` size pass, root FRN lookup, clipboard copy path/file, `ShellExecuteW` runas, Open with handlers (`SHAssocEnumHandlers`), Explorer scope (`IShellWindows`), drag-out (`SHDoDragDrop`), HKCU Run autostart, `WindowsProbe` access filter, eframe window (hidden start, hotkey thread, second-launch event, placement, focus, AccessKit labels), system theme read
+- Blockers: none; D1 confirmed and D4 revised by the owner on 2026-11-18 (see the owner-decisions thread); the two `mklink` tests run only on Windows
+
+### state-machines-and-debug (open)
+- From→To: claude.review-impl → claude.tower
+- Done: `docs/state-machines.md` (7 machines, gaps with dispositions); R1-R7 confirmed and fixed; extra fixes: Continue resume left state `indexing`, supervisor start reconcile of offline/serial, sizes `partial` and leftover rows at initial load, cursor ahead of the journal, service exit code and lost STOP, hotkey conflict notice, service state refresh, history cursor reset
+- Next: Windows run of the compile-checked parts (R7 show-from-hotkey-thread, service exit code, size-pass stop, Busy retry under real load); G-V8 and G-V9 are fixed (owner-decisions thread)
+- Files: docs/state-machines.md, crates/core (db/mod.rs, query.rs), crates/idx (busy.rs, supervisor.rs, usn_live.rs, initial.rs, stat_pass.rs, service.rs), crates/app (palette.rs, window/)
+- Verify: fmt --check; clippy -D warnings on host and x86_64-pc-windows-gnu; cargo test --workspace (all pass on Linux, 5 consecutive runs)
+- Blockers: none
+
+### owner-decisions-2026-11-18 (open)
+- From→To: claude.tower → claude.tower
+- Done: D1 confirmed; D4 revised to five theme families with dark and light faces (uika canon, tachyon from Agnes Tachyon colours, astra and pine from Yozora, midnight from mh-ticker); hotkey default Ctrl+Alt+Space; service stays per machine, per-user form described in spec §10; stale answers return at once, then request a catch-up (`refresh.rs`) and the palette re-queries in place; G-V8 and G-V9 fixed (chunked, stoppable walks with rowid-keyed walk FTS rows); advisory round 5 recorded (N01-N06); N05 done as exit 7 `NoMatch` (not an error); every FTS row keyed by rowid, so journal deletes and renames no longer scan the table, and older databases convert once at indexer start
+- Next: a real Windows run (see Verification: journal, LocalSystem service, hotkey, memory budget); Wine run done 2026-11-18 and fixed: service data folder (`--home`), `--volume C` device path, journal-less volume exit 4, accent-insensitive search, egui theme pin, empty-state wording
+- Files: crates/app/src/theme.rs, crates/app/src/window/{ui,mod}.rs, crates/app/src/palette.rs, crates/app/src/hotkey.rs, crates/core/src/{config,refresh}.rs, crates/idx/src/{walk,supervisor,migrate}.rs, docs/{settings,spec-m0,architecture-baseline,state-machines,feature-backlog}.md
+- Verify: fmt --check; clippy -D warnings on host and x86_64-pc-windows-gnu; cargo test --workspace
+- Blockers: none
+
+### palette-motion (open)
+- From→To: claude.tower → claude.tower
+- Done: entrance edge (70 ms, stays drawn) and selection slide (50 ms) in `motion.rs`, skipped when the OS animation setting is off; DWM open and close transitions turned off; brand design system written to `docs/design-system.md` with `docs/design-system/{tokens.json,components.css}`, mirrored in the claude.ai artifact "Tachyon"; palette text face is embedded Archivo Regular (OFL, `crates/app/assets/fonts/`), checked under Wine
+- Next: watch both on real Windows at 60 Hz and above; confirm the DWM attribute removes the OS fade
+- Files: crates/app/src/motion.rs, crates/app/src/window/{ui,mod}.rs, Cargo.toml, docs/architecture-baseline.md, docs/design-system.md, docs/design-system/
+- Verify: motion unit tests; Wine run shows intermediate selection positions over about three 60 fps frames per key press
+- Blockers: none
 
 ## Verification
-- (runbook pending)
+- Linux gate: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; the same with `--target x86_64-pc-windows-gnu`; `cargo test --workspace`
+- Windows binaries under Wine: `scripts/wine-check.sh` (needs wine64, mingw, the gnu target). Expected: everything passes except the two junction tests (Wine's `mklink /J` creates nothing)
+- Wine smoke run 2026-11-18, release `.exe` files: walk index, query, Unicode and accent-insensitive search, exit 7/0, `why`, `--volume C` reaching the journal call (Wine has none: exit 4), service install/start/stop/remove with `--home` in the registered command line and the service writing the user's `sugu.sqlite`, the palette window (search, highlight, Esc hides, a second launch shows it, uika and tachyon faces in dark and light, settings reload on show)
+- Still needs real Windows: palette motion timing and the DWM transition switch, the USN journal (initial load, live create/rename/delete, rowid conversion timing on a real index), LocalSystem service paths, junction tests, `Ctrl+Alt+Space` delivery (Wine under Xvfb did not deliver `WM_HOTKEY` from xdotool; a second launch shows the window through the same path), the 30 MB palette budget (Wine's RSS includes Wine itself)
+- GitHub Actions `windows` workflow (`.github/workflows/windows.yml`) runs all of the above on windows-latest once Actions billing allows a runner
+
+### public-prep (open)
+- From→To: gemini.tower → orchestrator
+- Done: ran public-readiness audit, added package metadata to `Cargo.toml` and `crates/*/Cargo.toml`, updated `README.md`, `docs/design-system.md`, and `docs/state-machines.md`, fixed `actions.rs` clippy lint and moved `serde_json` to `dev-dependencies` in `tachyon-core`, and applied state-machine fixes (`usn_live.rs` non-blocking catchup read, `window/mod.rs` initial `shown_at`/`!pending_focus` and visible `HotkeyConflict` handling, `tray.rs`/`hotkey_thread.rs` rebind rollback, `query.rs`/`refresh.rs`/`probe.rs` offline volume stale exclusion, `supervisor.rs` startup drive-mask root filter, `ui.rs` `DRAG_STARTED` reset, `palette.rs` `on_show` no-DB status and `poll_refresh` status update) with unit tests
+- Next: wire `crates/app/assets/icons/tachyon.ico` / `tachyon.png` if desired before tagging, decide on `docs/spec-m0.md` external atlas links and `crates/idx/src/service.rs:446` test path, run `x86_64-pc-windows-gnu` clippy and Windows hardware verification, and commit
+- Files: Cargo.toml, README.md, WORKSTACK.md, docs/design-system.md, docs/state-machines.md, crates/core/Cargo.toml, crates/idx/Cargo.toml, crates/app/Cargo.toml, crates/core/src/{query,refresh,probe}.rs, crates/idx/src/{usn_live,supervisor}.rs, crates/app/src/{actions,palette,tray}.rs, crates/app/src/window/{mod,ui,hotkey_thread}.rs
+- Verify: `cargo fmt --all --check` (pass), `cargo clippy --workspace --all-targets -- -D warnings` (pass, 0 warnings), `cargo test --workspace` (pass: 54+24+8+74+54 = 214 passed, 2 ignored nightly benchmarks); `x86_64-pc-windows-gnu` target not installed on this host
+- Blockers: none
+

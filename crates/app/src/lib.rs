@@ -1,22 +1,34 @@
 //! Tachyon CLI & UI crate root.
 
 pub mod actions;
+pub mod autostart;
+pub mod focus;
+pub mod hotkey;
+pub mod motion;
 pub mod palette;
+pub mod placement;
+pub mod scope;
+#[cfg(windows)]
+pub mod shell;
+pub mod text;
 pub mod theme;
 pub mod tray;
+#[cfg(windows)]
+pub mod window;
 
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
 use actions::{execute_verb, Verb};
+use tachyon_core::access::platform_filter;
 use tachyon_core::config::Config;
 use tachyon_core::db::{list_volumes, open_readonly, open_writer};
 use tachyon_core::exit::{Error, Exit, Result};
 use tachyon_core::paths::{PathEnvironment, Paths};
 use tachyon_core::probe::{build_probe_doc, status_probe_exit};
-use tachyon_core::query::{query_index, QueryFilter};
-use tachyon_idx::service::{apply_service_action, ServiceAction};
+use tachyon_core::query::{query_with, QueryContext, QueryFilter, QueryResponse, SortKey};
+use tachyon_idx::service::ServiceAction;
 use tachyon_idx::usn::{probe_volume_usn, validate_usn_filesystem};
 use tachyon_idx::walk::{walk_directory, WalkOptions};
 
@@ -31,6 +43,9 @@ pub struct Cli {
     pub probe: bool,
     #[arg(long)]
     pub status: bool,
+    /// Start the palette hidden (used by the autostart entry)
+    #[arg(long)]
+    pub background: bool,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -46,13 +61,45 @@ pub enum Command {
         kind: Option<String>,
         #[arg(long)]
         root: Option<String>,
+        /// Skip this many ranked results (paging)
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Order: rank (default), size, date or name
+        #[arg(long, default_value = "rank")]
+        sort: String,
+        /// Include hidden and system entries
+        #[arg(long)]
+        show_hidden: bool,
+        /// Include entries of offline volumes
+        #[arg(long)]
+        include_offline: bool,
+        /// Add size and modified-date columns to text output
+        #[arg(short = 'l', long)]
+        long: bool,
         #[arg(long)]
         json: bool,
+        /// Print only paths, each terminated by NUL (for xargs -0)
+        #[arg(short = '0', long = "null", conflicts_with_all = ["json", "long"])]
+        null: bool,
     },
     /// Open a result by path or "(volume_id:frn)" id
     Open { target: String },
     /// Reveal a result in Explorer by path or "(volume_id:frn)" id
     Reveal { target: String },
+    /// Open a result elevated (UAC prompt)
+    Runas { target: String },
+    /// Copy a result's full path, or with --file the file itself, to the clipboard
+    Copy {
+        target: String,
+        #[arg(long)]
+        file: bool,
+    },
+    /// List the open-with handlers for a result, or open it with --handler <name>
+    OpenWith {
+        target: String,
+        #[arg(long)]
+        handler: Option<String>,
+    },
     /// Report volume modes, counts, and index staleness
     Status {
         #[arg(long)]
@@ -84,6 +131,21 @@ pub enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Explain why a path is or is not findable (exit 0 findable, 3 not)
+    Why {
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or change the global hotkey
+    Hotkey {
+        /// `set` or `show`
+        action: String,
+        /// Combo for `set`, for example Ctrl+Alt+Space
+        combo: Option<String>,
+    },
+    /// Start the palette at login: enable, disable or status
+    Autostart { action: String },
     /// Emit machine-readable M0 probe document
     Probe {
         #[arg(long)]
@@ -94,6 +156,8 @@ pub enum Command {
 #[derive(Debug, Clone)]
 pub struct WipeReport {
     pub removed_bytes: u64,
+    /// `tachyon-ui.sqlite` (launch counts, history, pins) existed and was removed too.
+    pub removed_ui_ledger: bool,
     pub rebuild_estimate_note: String,
 }
 
@@ -108,7 +172,19 @@ pub fn wipe_database(db_path: &Path, yes: bool) -> Result<WipeReport> {
     let wal = PathBuf::from(format!("{}-wal", db_path.display()));
     let shm = PathBuf::from(format!("{}-shm", db_path.display()));
 
-    for candidate in [db_path, wal.as_path(), shm.as_path()] {
+    let ui = db_path.with_file_name(tachyon_core::ui_db::UI_DB_FILE);
+    let ui_wal = PathBuf::from(format!("{}-wal", ui.display()));
+    let ui_shm = PathBuf::from(format!("{}-shm", ui.display()));
+    let removed_ui_ledger = ui.exists();
+
+    for candidate in [
+        db_path,
+        wal.as_path(),
+        shm.as_path(),
+        ui.as_path(),
+        ui_wal.as_path(),
+        ui_shm.as_path(),
+    ] {
         if candidate.exists() {
             let len = std::fs::metadata(candidate).map(|m| m.len()).unwrap_or(0);
             std::fs::remove_file(candidate).map_err(|source| Error::Io {
@@ -121,6 +197,7 @@ pub fn wipe_database(db_path: &Path, yes: bool) -> Result<WipeReport> {
 
     Ok(WipeReport {
         removed_bytes,
+        removed_ui_ledger,
         rebuild_estimate_note:
             "Next index requires full rebuild (< 8 s per 1M names in usn mode, ~45-90 s in walk mode)"
                 .to_string(),
@@ -142,6 +219,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
     let paths = Paths::resolve(&env)?;
     paths.ensure_dirs()?;
     let cfg = Config::load(&paths.config)?;
+    cfg.report_unknown(&mut std::collections::BTreeSet::new());
 
     if cli.probe {
         return run_probe(&paths, &cfg, true);
@@ -151,12 +229,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
     }
 
     let Some(cmd) = cli.command else {
-        println!(
-            "tachyon palette ready (hotkey={}; read-only ledger={})",
-            cfg.hotkey,
-            paths.db.display()
-        );
-        return Ok(Exit::Ok);
+        return run_palette(&paths, &cfg, cli.background);
     };
 
     match cmd {
@@ -165,25 +238,76 @@ fn dispatch(cli: Cli) -> Result<Exit> {
             limit,
             kind,
             root,
+            offset,
+            sort,
+            show_hidden,
+            include_offline,
+            long,
             json,
+            null,
         } => {
-            if text.trim().is_empty() {
+            let sort = parse_sort(&sort)?;
+            let empty = text.trim().is_empty();
+            if empty {
                 if json {
-                    println!("{{\"stale\":false,\"results\":[]}}");
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&empty_response(offset)).unwrap_or_default()
+                    );
                 }
                 return Ok(Exit::Ok);
             }
             let conn = open_readonly(&paths.db, cfg.busy_timeout_ms)?;
-            let resp = query_index(&conn, &text, &QueryFilter { limit, kind, root })?;
+            let mut access = platform_filter();
+            let mut ctx = QueryContext {
+                access: Some(&mut access),
+                ..Default::default()
+            };
+            let resp = query_with(
+                &conn,
+                &text,
+                &QueryFilter {
+                    limit: if limit == 0 { cfg.max_results } else { limit },
+                    offset,
+                    kind,
+                    root,
+                    show_hidden: show_hidden || cfg.show_hidden,
+                    include_offline,
+                    sort,
+                },
+                &mut ctx,
+            )?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&resp).unwrap_or_default()
                 );
+            } else if null {
+                use std::io::Write;
+                let mut out = std::io::stdout().lock();
+                for row in &resp.results {
+                    let _ = out.write_all(row.path.as_bytes());
+                    let _ = out.write_all(&[0]);
+                }
             } else {
                 for row in &resp.results {
-                    println!("[{}] {}", row.kind, row.path);
+                    println!("{}", format_text_row(row, long));
                 }
+                if resp.more {
+                    eprintln!(
+                        "tachyon: more matches exist (use --offset {})",
+                        resp.offset + resp.results.len()
+                    );
+                }
+            }
+            // The answer above is already out. A stale index also asks the indexer to catch up,
+            // so the next query is fresh; the request is a file touch and never blocks.
+            if resp.stale && tachyon_core::refresh::request(&paths.db) && !json && !null {
+                eprintln!("tachyon: index may be behind; asked the indexer to catch up");
+            }
+            // Exit 7 is "no matches", not a failure (see `Exit::NoMatch`).
+            if resp.results.is_empty() {
+                return Ok(Exit::NoMatch);
             }
             Ok(Exit::Ok)
         }
@@ -195,6 +319,28 @@ fn dispatch(cli: Cli) -> Result<Exit> {
         Command::Reveal { target } => {
             let p = resolve_target_path(&paths.db, cfg.busy_timeout_ms, &target)?;
             execute_verb(Verb::Reveal, &p)?;
+            Ok(Exit::Ok)
+        }
+        Command::Runas { target } => {
+            let p = resolve_target_path(&paths.db, cfg.busy_timeout_ms, &target)?;
+            execute_verb(Verb::RunAsAdmin, &p)?;
+            Ok(Exit::Ok)
+        }
+        Command::Copy { target, file } => {
+            let p = resolve_target_path(&paths.db, cfg.busy_timeout_ms, &target)?;
+            execute_verb(if file { Verb::CopyFile } else { Verb::CopyPath }, &p)?;
+            Ok(Exit::Ok)
+        }
+        Command::OpenWith { target, handler } => {
+            let p = resolve_target_path(&paths.db, cfg.busy_timeout_ms, &target)?;
+            match handler {
+                Some(h) => actions::invoke_open_with(&p, &h)?,
+                None => {
+                    for h in actions::list_open_with(&p)? {
+                        println!("{}", h.ui_name);
+                    }
+                }
+            }
             Ok(Exit::Ok)
         }
         Command::Status { probe, json } => {
@@ -214,6 +360,8 @@ fn dispatch(cli: Cli) -> Result<Exit> {
             excludes,
         } => {
             let mut conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
+            tachyon_idx::migrate::ensure_fts_names(&mut conn)?;
+            tachyon_idx::migrate::ensure_fts_keyed(&mut conn)?;
             let mut merged_excludes = cfg.excludes.clone();
             merged_excludes.extend(excludes);
             if let Some(root) = walk {
@@ -222,6 +370,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                     &root,
                     &WalkOptions {
                         excludes: merged_excludes,
+                        default_excludes: cfg.default_excludes,
                         follow_links: follow_links || cfg.follow_links,
                         limit,
                         rebuild,
@@ -231,6 +380,7 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                 println!("indexed {} entries (mode=walk)", report.inserted);
                 Ok(Exit::Ok)
             } else if let Some(vol) = volume {
+                let vol = tachyon_idx::volumes::normalize_mount(&vol);
                 if !cfg!(windows) {
                     return Err(Error::Unsupported(
                         "USN journal indexing requires Windows".to_string(),
@@ -238,6 +388,12 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                 }
                 if probe_volume_usn(&vol) != Some(true) {
                     validate_usn_filesystem("unknown")?;
+                }
+                #[cfg(windows)]
+                {
+                    drop(conn);
+                    tachyon_idx::usn_live::index_volume_once(&paths.db, &cfg, &vol)?;
+                    println!("usn index up to date for {vol}");
                 }
                 Ok(Exit::Ok)
             } else {
@@ -256,10 +412,14 @@ fn dispatch(cli: Cli) -> Result<Exit> {
             };
             #[cfg(windows)]
             {
-                let mut mgr = tachyon_idx::service::WindowsScmManager;
+                use tachyon_idx::service::apply_service_action;
+                let mut mgr = tachyon_idx::service::WindowsScmManager {
+                    home: Some(paths.home.clone()),
+                };
                 let conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
+                // The service host is `tachyon-idx.exe`, installed next to this binary.
                 let exe = std::env::current_exe()
-                    .map(|p| p.display().to_string())
+                    .map(|p| p.with_file_name("tachyon-idx.exe").display().to_string())
                     .unwrap_or_else(|_| "tachyon-idx.exe".to_string());
                 apply_service_action(&mut mgr, act, &exe, Some(&conn), Utc::now().timestamp())?;
                 println!("service {action} ok");
@@ -281,10 +441,133 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                 paths.db.display(),
                 report.rebuild_estimate_note
             );
+            if report.removed_ui_ledger {
+                println!(
+                    "also removed {} (launch counts, query history and pins)",
+                    paths.ui_db.display()
+                );
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Why { path, json } => {
+            let conn = open_readonly(&paths.db, cfg.busy_timeout_ms).ok();
+            let mut access = platform_filter();
+            let report = tachyon_core::why::why(conn.as_ref(), &cfg, &path, &mut access)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                print!("{}", report.render());
+            }
+            Ok(if report.findable {
+                Exit::Ok
+            } else {
+                Exit::NotFound
+            })
+        }
+        Command::Hotkey { action, combo } => match (action.to_ascii_lowercase().as_str(), combo) {
+            ("set", Some(combo)) => {
+                let binding = hotkey::parse(&combo)?;
+                tachyon_core::config::write_string_key(&paths.config, "hotkey", &binding.label)?;
+                println!(
+                    "hotkey set to {} in {} (the palette picks it up the next time it opens)",
+                    binding.label,
+                    paths.config.display()
+                );
+                Ok(Exit::Ok)
+            }
+            ("set", None) => Err(Error::Cli("hotkey set needs a combo".to_string())),
+            ("show", _) => {
+                let binding = hotkey::parse(&cfg.hotkey)?;
+                println!("{}", binding.label);
+                Ok(Exit::Ok)
+            }
+            (other, _) => Err(Error::Cli(format!(
+                "unknown hotkey action '{other}' (set or show)"
+            ))),
+        },
+        Command::Autostart { action } => {
+            let act = autostart::AutostartAction::parse(&action).ok_or_else(|| {
+                Error::Cli(format!(
+                    "unknown autostart action '{action}' (enable, disable or status)"
+                ))
+            })?;
+            println!("{}", autostart::run_platform(act)?);
             Ok(Exit::Ok)
         }
         Command::Probe { json } => run_probe(&paths, &cfg, json || true),
     }
+}
+
+#[cfg(windows)]
+fn run_palette(paths: &Paths, _cfg: &Config, background: bool) -> Result<Exit> {
+    let cache = tachyon_core::config::ConfigCache::load(&paths.config)?;
+    window::run(paths.clone(), cache, background)?;
+    Ok(Exit::Ok)
+}
+
+/// The palette window is Windows only (baseline D3); the CLI verbs work everywhere.
+#[cfg(not(windows))]
+fn run_palette(_paths: &Paths, _cfg: &Config, _background: bool) -> Result<Exit> {
+    Err(Error::Unsupported(
+        "the palette window requires Windows; use `tachyon query` here".to_string(),
+    ))
+}
+
+fn parse_sort(raw: &str) -> Result<SortKey> {
+    match raw.to_ascii_lowercase().as_str() {
+        "rank" => Ok(SortKey::Rank),
+        "size" => Ok(SortKey::Size),
+        "date" => Ok(SortKey::Date),
+        "name" => Ok(SortKey::Name),
+        other => Err(Error::Cli(format!(
+            "unknown --sort '{other}' (rank, size, date or name)"
+        ))),
+    }
+}
+
+fn empty_response(offset: usize) -> QueryResponse {
+    QueryResponse {
+        stale: false,
+        results: Vec::new(),
+        offset,
+        more: false,
+        total_hint: Some(0),
+        sizes_partial: false,
+        filtered_by_access: 0,
+    }
+}
+
+/// `[kind] path`, or with `long` a size and a UTC date column in front.
+pub fn format_text_row(row: &tachyon_core::query::QueryResultRow, long: bool) -> String {
+    if !long {
+        return format!("[{}] {}", row.kind, row.path);
+    }
+    let size = row.size.map_or_else(|| "-".to_string(), human_size);
+    let date = row
+        .mtime
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map_or_else(
+            || "-".to_string(),
+            |d| d.format("%Y-%m-%d %H:%M").to_string(),
+        );
+    format!("{size:>9} {date:>16} [{}] {}", row.kind, row.path)
+}
+
+pub fn human_size(bytes: i64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.1} {}", UNITS[unit])
 }
 
 fn resolve_target_path(db: &Path, busy_ms: u64, target: &str) -> Result<PathBuf> {
@@ -292,13 +575,7 @@ fn resolve_target_path(db: &Path, busy_ms: u64, target: &str) -> Result<PathBuf>
         if let (Ok(vol), Ok(frn)) = (vol_str.parse::<i64>(), frn_str.parse::<i64>()) {
             if vol > 0 {
                 let conn = open_readonly(db, busy_ms)?;
-                let path: Option<String> = conn
-                    .query_row(
-                        "SELECT path FROM tachyon_fts WHERE volume_id = ?1 AND frn = ?2 LIMIT 1",
-                        rusqlite::params![vol, frn],
-                        |r| r.get(0),
-                    )
-                    .ok();
+                let path = tachyon_core::db::fts_path(&conn, vol, frn)?;
                 if let Some(p) = path {
                     return Ok(PathBuf::from(p));
                 }
@@ -356,4 +633,22 @@ fn run_probe(paths: &Paths, cfg: &Config, json: bool) -> Result<Exit> {
         );
     }
     Ok(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_size(10), "10 B");
+        assert_eq!(human_size(1536), "1.5 KB");
+        assert_eq!(human_size(5 << 30), "5.0 GB");
+    }
+
+    #[test]
+    fn sort_names_parse() {
+        assert_eq!(parse_sort("SIZE").unwrap(), SortKey::Size);
+        assert!(parse_sort("x").is_err());
+    }
 }
