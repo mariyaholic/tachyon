@@ -1,6 +1,7 @@
 //! Painting and key routing for the palette window. Colours come from `theme.rs` only.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use eframe::egui::{
     self, text::LayoutJob, Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId,
@@ -8,19 +9,24 @@ use eframe::egui::{
 };
 
 use tachyon_core::config::{ThemeFamily, ThemeSetting};
-use tachyon_core::query::QueryResultRow;
+use tachyon_core::disks::{DiskDecision, DiskInfo};
+use tachyon_core::query::{MatchKind, QueryResultRow};
 use tachyon_core::query_lang;
 use tachyon_core::update::{UpdateCheckMode, UpdateInstallPhase};
 
 use crate::indexer::IndexJobState;
 use crate::motion::Motion;
-use crate::palette::{Command, Key as PKey, Mods, PaletteController};
+use crate::palette::{ActiveTab, Command, Key as PKey, Mods, PaletteController};
 use crate::text::{ellipsize_middle, match_spans};
 use crate::theme::{self, Rgb};
 
 use super::UiMsg;
 
 const ROW_HEIGHT: f32 = 40.0;
+const MATCH_HEADER_HEIGHT: f32 = 24.0;
+const NAVBAR_HEIGHT: f32 = 44.0;
+const BUTTON_HEIGHT: f32 = 32.0;
+static PALETTE_THREAD: AtomicU32 = AtomicU32::new(0);
 
 fn c(rgb: Rgb) -> Color32 {
     Color32::from_rgb(rgb.0, rgb.1, rgb.2)
@@ -29,13 +35,13 @@ fn c(rgb: Rgb) -> Color32 {
 /// Archivo Regular, the palette's text face (design system `ui` family).
 const ARCHIVO: &[u8] = include_bytes!("../../assets/fonts/Archivo-Regular.ttf");
 
-/// Installs visuals and fonts: the embedded Archivo face first, then the installed Segoe UI and
-/// Meiryo (Japanese) as fallbacks for glyphs Archivo lacks.
+/// Installs the embedded Archivo face and Windows text, symbol and Japanese fallbacks.
 pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSetting) {
     apply_theme(ctx, family, setting);
     let mut fonts = FontDefinitions::default();
     for (name, file) in [
         ("segoe", r"C:\Windows\Fonts\segoeui.ttf"),
+        ("segoe-symbol", r"C:\Windows\Fonts\seguisym.ttf"),
         ("meiryo", r"C:\Windows\Fonts\meiryo.ttc"),
     ] {
         if let Ok(bytes) = std::fs::read(file) {
@@ -58,8 +64,7 @@ pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSet
             list.insert(0, f);
         }
     }
-    // Archivo (SIL OFL 1.1, `assets/fonts/OFL.txt`) is embedded and leads the proportional
-    // family; Segoe UI and Meiryo stay behind it for glyphs Archivo lacks, Japanese included.
+    // Archivo (SIL OFL 1.1, `assets/fonts/OFL.txt`) leads the proportional family.
     fonts.font_data.insert(
         "archivo".to_string(),
         std::sync::Arc::new(FontData::from_static(ARCHIVO)),
@@ -177,21 +182,56 @@ pub fn disable_os_transitions(hwnd: isize) {
     }
 }
 
+pub fn register_window_thread() {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    // SAFETY: The call has no arguments and returns the calling thread's ID.
+    PALETTE_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+}
+
 pub fn find_window() -> Option<isize> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+    let palette_thread = PALETTE_THREAD.load(Ordering::Acquire);
+    if palette_thread == 0 {
+        return None;
+    }
     let title: Vec<u16> = super::WINDOW_TITLE
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: `title` is NUL-terminated.
-    let h = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-    if h.is_null() {
-        return None;
+    let mut hwnd = null_mut();
+    loop {
+        // SAFETY: The title is NUL-terminated and the previous HWND came from FindWindowExW.
+        hwnd = unsafe { FindWindowExW(null_mut(), hwnd, std::ptr::null(), title.as_ptr()) };
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        // SAFETY: The PID output points to a writable u32.
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        // The tray also has a Tachyon window and runs on the hotkey thread.
+        if thread == palette_thread && pid == std::process::id() {
+            return Some(hwnd as isize);
+        }
     }
-    let mut pid = 0;
-    // The PID output points to a writable u32.
-    unsafe { GetWindowThreadProcessId(h, &mut pid) };
-    (pid == std::process::id()).then_some(h as isize)
+}
+
+pub fn apply_large_window_icon(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON, WM_SETICON,
+    };
+
+    crate::tray::apply_window_icon(hwnd);
+    // SAFETY: Windows validates the HWND. The small icon remains valid while the window holds it.
+    unsafe {
+        if SendMessageW(hwnd as _, WM_GETICON, ICON_BIG as _, 0) != 0 {
+            return;
+        }
+        let icon = SendMessageW(hwnd as _, WM_GETICON, ICON_SMALL as _, 0);
+        if icon != 0 {
+            SendMessageW(hwnd as _, WM_SETICON, ICON_BIG as _, icon);
+        }
+    }
 }
 
 /// Wakes a hidden viewport so the UI thread can handle the queued show request.
@@ -224,21 +264,29 @@ pub fn show_if_not_drawable() {
 }
 
 /// Moves the window to the monitor under the cursor (F12), sized in that monitor's DPI scale.
-pub fn place_window() {
+pub fn place_window(maximized: bool, width: u32, height: u32) {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, SetWindowPos, HWND_TOPMOST, SWP_SHOWWINDOW,
+        GetCursorPos, IsZoomed, SetWindowPos, SWP_NOZORDER, SWP_SHOWWINDOW,
     };
 
+    if maximized {
+        return;
+    }
     let Some(hwnd) = find_window() else { return };
     // SAFETY: out-pointers are valid for the calls; the monitor handle comes from the OS.
     unsafe {
+        if IsZoomed(hwnd as _) != 0 {
+            return;
+        }
         let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
+        if GetCursorPos(&mut pt) == 0 {
+            return;
+        }
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut info: MONITORINFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -247,26 +295,21 @@ pub fn place_window() {
         }
         let (mut dx, mut dy) = (96u32, 96u32);
         GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let scale = dx as f32 / 96.0;
         let work = crate::placement::Rect {
             left: info.rcWork.left,
             top: info.rcWork.top,
             right: info.rcWork.right,
             bottom: info.rcWork.bottom,
         };
-        let logical = (
-            crate::placement::LOGICAL_WIDTH,
-            crate::placement::LOGICAL_HEIGHT,
-        );
-        let (x, y) = crate::placement::place(work, logical, scale);
+        let rect = crate::placement::place_window_rect(work, dx, width as f32, height as f32);
         SetWindowPos(
             hwnd as _,
-            HWND_TOPMOST,
-            x,
-            y,
-            (logical.0 * scale).round() as i32,
-            (logical.1 * scale).round() as i32,
-            SWP_SHOWWINDOW,
+            std::ptr::null_mut(),
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            SWP_NOZORDER | SWP_SHOWWINDOW,
         );
     }
 }
@@ -322,11 +365,15 @@ pub fn reset_drag_started() {
     DRAG_STARTED.with(|d| d.set(false));
 }
 
-pub fn set_settings_open(ctl: &mut PaletteController, open: bool) {
-    if open && !ctl.state.settings_open {
+pub fn set_active_tab(ctx: &egui::Context, ctl: &mut PaletteController, tab: ActiveTab) {
+    if tab == ctl.state.active_tab {
+        return;
+    }
+    if tab == ActiveTab::Settings {
         ctl.state.hotkey_draft.clone_from(&ctl.config.config.hotkey);
     }
-    ctl.state.settings_open = open;
+    ctl.state.active_tab = tab;
+    ctx.request_repaint();
 }
 
 pub fn draw(
@@ -335,23 +382,25 @@ pub fn draw(
     motion: &mut Motion,
     requery: &mut bool,
     hide: &mut bool,
+    maximized: bool,
+    logo: &egui::TextureHandle,
 ) -> Option<UiMsg> {
     if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Q)) {
         return Some(UiMsg::Quit);
     }
     if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Comma)) {
-        let open = !ctl.state.settings_open;
-        set_settings_open(ctl, open);
+        let tab = if ctl.state.active_tab == ActiveTab::Settings {
+            ActiveTab::Search
+        } else {
+            ActiveTab::Settings
+        };
+        set_active_tab(ctx, ctl, tab);
     }
     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        if ctl.state.settings_open {
-            set_settings_open(ctl, false);
-        } else {
-            *hide = true;
-            return None;
-        }
+        *hide = true;
     }
 
+    let navbar_action = draw_navbar(ctx, ctl, hide, maximized, logo);
     let frame = egui::Frame::new()
         .fill(c(theme::active().ground))
         .stroke(Stroke::new(1.0_f32, c(theme::active().line_strong)))
@@ -359,52 +408,307 @@ pub fn draw(
     let action = egui::CentralPanel::default()
         .frame(frame)
         .show(ctx, |ui| {
-            if draw_header(ui, ctl, hide) {
-                return Some(UiMsg::Quit);
-            }
-            if let Some(notice) = &ctl.state.notice {
-                ui.colored_label(c(theme::active().lining), notice);
-            }
-            if ctl.state.settings_open {
-                draw_settings(ui, ctl)
-            } else {
-                draw_search(ui, ctl, motion, requery, hide);
-                None
+            set_control_spacing(ui);
+            match ctl.state.active_tab {
+                ActiveTab::Search => {
+                    draw_disk_prompt(ui, ctl);
+                    draw_notice(ui, ctl);
+                    draw_search(ui, ctl, motion, requery, hide);
+                    None
+                }
+                ActiveTab::Disks => {
+                    draw_notice(ui, ctl);
+                    draw_disks(ui, ctl);
+                    None
+                }
+                ActiveTab::Settings => {
+                    draw_notice(ui, ctl);
+                    draw_settings(ui, ctl, maximized)
+                }
             }
         })
         .inner;
+    if !maximized {
+        resize_from_window_edge(ctx);
+    }
     let now = std::time::Instant::now();
     paint_entrance_edge(ctx, motion.entrance(now));
     if motion.running(now) {
         ctx.request_repaint();
     }
-    action
+    navbar_action.or(action)
 }
 
-fn draw_header(ui: &mut egui::Ui, ctl: &mut PaletteController, hide: &mut bool) -> bool {
+fn draw_navbar(
+    ctx: &egui::Context,
+    ctl: &mut PaletteController,
+    hide: &mut bool,
+    maximized: bool,
+    logo: &egui::TextureHandle,
+) -> Option<UiMsg> {
     let t = theme::active();
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Tachyon").strong().color(c(t.text)));
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            let quit = compact_button(ui, "×", t.text).on_hover_text("Quit Tachyon (Ctrl+Q)");
-            quit.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Quit Tachyon")
-            });
-            if compact_button(ui, "Hide", t.text).clicked() {
-                *hide = true;
-            }
-            if compact_button(ui, "Settings", t.text)
-                .on_hover_text("Toggle Settings (Ctrl+,)")
-                .clicked()
-            {
-                let open = !ctl.state.settings_open;
-                set_settings_open(ctl, open);
-            }
-            quit.clicked()
+    let navbar = egui::TopBottomPanel::top("navbar")
+        .exact_height(NAVBAR_HEIGHT)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(c(t.panel))
+                .inner_margin(egui::Margin::symmetric(12, 0)),
+        )
+        .show(ctx, |ui| {
+            set_control_spacing(ui);
+            ui.horizontal_centered(|ui| {
+                ui.image((logo.id(), Vec2::splat(20.0)));
+                ui.label(
+                    egui::RichText::new(super::WINDOW_TITLE)
+                        .size(15.0)
+                        .color(c(t.bright)),
+                );
+                ui.add_space(10.0);
+                for (tab, label) in [
+                    (ActiveTab::Search, "Search"),
+                    (ActiveTab::Disks, "Disks"),
+                    (ActiveTab::Settings, "Settings"),
+                ] {
+                    if choice_button(ui, label, ctl.state.active_tab == tab, 13.5).clicked() {
+                        set_active_tab(ctx, ctl, tab);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let quit = icon_button(ui, "×", "Quit Tachyon (Ctrl+Q)");
+                    let (glyph, tooltip) = if maximized {
+                        ("❐", "Restore (F11)")
+                    } else {
+                        ("□", "Maximize (F11)")
+                    };
+                    let maximize = icon_button(ui, glyph, tooltip);
+                    let hide_button = icon_button(ui, "—", "Hide to tray (Esc)");
+                    if hide_button.clicked() {
+                        *hide = true;
+                    }
+                    let (_, spacer) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), NAVBAR_HEIGHT),
+                        Sense::click_and_drag(),
+                    );
+                    if spacer.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if quit.clicked() {
+                        Some(UiMsg::Quit)
+                    } else if maximize.clicked() || spacer.double_clicked() {
+                        Some(UiMsg::ToggleMaximized)
+                    } else {
+                        None
+                    }
+                })
+                .inner
+            })
+            .inner
+        });
+    let rect = navbar.response.rect;
+    ctx.layer_painter(navbar.response.layer_id).hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, c(t.line)),
+    );
+    navbar.inner
+}
+
+fn resize_from_window_edge(ctx: &egui::Context) {
+    use egui::{viewport::ResizeDirection, CursorIcon};
+
+    let (pointer, pressed) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed()));
+    let Some(pointer) = pointer else { return };
+    let rect = ctx.screen_rect();
+    let edge = |value: f32, min: f32, max: f32| {
+        if value < min + 5.0 {
+            -1
+        } else if value >= max - 5.0 {
+            1
+        } else {
+            0
+        }
+    };
+    let (direction, cursor) = match (
+        edge(pointer.x, rect.left(), rect.right()),
+        edge(pointer.y, rect.top(), rect.bottom()),
+    ) {
+        (-1, -1) => (ResizeDirection::NorthWest, CursorIcon::ResizeNwSe),
+        (1, -1) => (ResizeDirection::NorthEast, CursorIcon::ResizeNeSw),
+        (-1, 1) => (ResizeDirection::SouthWest, CursorIcon::ResizeNeSw),
+        (1, 1) => (ResizeDirection::SouthEast, CursorIcon::ResizeNwSe),
+        (0, -1) => (ResizeDirection::North, CursorIcon::ResizeVertical),
+        (0, 1) => (ResizeDirection::South, CursorIcon::ResizeVertical),
+        (-1, 0) => (ResizeDirection::West, CursorIcon::ResizeHorizontal),
+        (1, 0) => (ResizeDirection::East, CursorIcon::ResizeHorizontal),
+        _ => return,
+    };
+    ctx.set_cursor_icon(cursor);
+    if pressed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+    }
+}
+
+fn draw_notice(ui: &mut egui::Ui, ctl: &mut PaletteController) {
+    let Some(notice) = &ctl.state.notice else {
+        return;
+    };
+    let t = theme::active();
+    let color = if ctl.state.notice_is_error {
+        t.lining
+    } else {
+        t.text
+    };
+    let dismiss = egui::Frame::new()
+        .fill(c(t.panel))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - 42.0).max(1.0));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(notice).size(13.0).color(c(color)))
+                            .wrap(),
+                    );
+                });
+                icon_button(ui, "×", "Dismiss notice").clicked()
+            })
+            .inner
         })
-        .inner
-    })
-    .inner
+        .inner;
+    if dismiss {
+        ctl.state.clear_notice();
+    }
+}
+
+fn disk_title(disk: &DiskInfo) -> String {
+    let mut details = Vec::new();
+    if disk.is_system {
+        details.push("System".to_owned());
+    }
+    if !disk.label.is_empty() && !(disk.is_system && disk.label.eq_ignore_ascii_case("system")) {
+        details.push(disk.label.clone());
+    }
+    if let Some(bytes) = disk.total_bytes.and_then(|size| i64::try_from(size).ok()) {
+        let size = crate::human_size(bytes).replace(".0 ", " ");
+        details.push(size);
+    }
+    if details.is_empty() {
+        disk.root.clone()
+    } else {
+        format!("{} ({})", disk.root, details.join(", "))
+    }
+}
+
+fn draw_disk_prompt(ui: &mut egui::Ui, ctl: &mut PaletteController) {
+    let Some(disk) = ctl.pending_disk_prompt() else {
+        return;
+    };
+    let t = theme::active();
+    egui::Frame::new()
+        .fill(c(t.panel))
+        .corner_radius(4_u8)
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Index drive {} too?", disk_title(&disk)))
+                        .size(13.0)
+                        .color(c(t.bright)),
+                );
+                for (decision, label, color) in [
+                    (DiskDecision::Yes, "Yes", t.accent),
+                    (DiskDecision::No, "No", t.text),
+                    (DiskDecision::Later, "Later", t.text),
+                ] {
+                    if control_button(ui, label, color).clicked() {
+                        let result = ctl.decide_disk(disk.letter, decision);
+                        show_settings_error(ctl, result);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if control_button(ui, "Always", t.text).clicked() {
+                    let result = ctl.set_auto_index_new_disks(true);
+                    show_settings_error(ctl, result);
+                    ui.ctx().request_repaint();
+                }
+            });
+        });
+}
+
+fn draw_disks(ui: &mut egui::Ui, ctl: &mut PaletteController) {
+    setting_checkbox(
+        ui,
+        "Always index new disks",
+        ctl.config.config.auto_index_new_disks,
+        ctl,
+        PaletteController::set_auto_index_new_disks,
+    );
+    draw_index_banner(ui, ctl, false);
+    let t = theme::active();
+    egui::ScrollArea::vertical()
+        .id_salt("disks")
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            if ctl.state.disks.is_empty() {
+                ui.colored_label(c(t.muted), "No fixed drives found.");
+            }
+            for disk in ctl.state.disks.clone() {
+                ui.push_id(disk.letter, |ui| draw_disk_row(ui, ctl, &disk));
+            }
+        });
+}
+
+fn draw_disk_row(ui: &mut egui::Ui, ctl: &mut PaletteController, disk: &DiskInfo) {
+    let t = theme::active();
+    let decision = ctl.disk_decision(disk);
+    egui::Frame::new()
+        .fill(c(t.panel))
+        .corner_radius(4_u8)
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let reindex = ui.add_enabled_ui(!ctl.indexer.is_running(), |ui| {
+                        control_button(ui, "Re-index", t.text)
+                    });
+                    if reindex.inner.clicked() && !ctl.reindex_disk(disk.letter) {
+                        ctl.state
+                            .set_notice(format!("Could not re-index drive {}.", disk.root), true);
+                    }
+                    ui.add_space(6.0);
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (choice, label) in [
+                            (DiskDecision::Later, "Later"),
+                            (DiskDecision::No, "No"),
+                            (DiskDecision::Yes, "Yes"),
+                        ] {
+                            if disk.is_system && choice == DiskDecision::Later {
+                                continue;
+                            }
+                            let selected = decision == Some(choice);
+                            if choice_button(ui, label, selected, 13.0).clicked() {
+                                let result = ctl.save_disk_decision(disk.letter, choice);
+                                show_settings_error(ctl, result);
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+                    let title = disk_title(disk);
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&title).size(13.0).color(c(t.bright)),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(title);
+                    });
+                });
+            });
+        });
 }
 
 fn draw_search(
@@ -428,7 +732,7 @@ fn draw_search(
         }
         Command::LoadMore => {
             if let Err(e) = ctl.load_more() {
-                ctl.state.notice = Some(e.to_string());
+                ctl.state.set_notice(e.to_string(), true);
             }
         }
         verb => {
@@ -436,7 +740,7 @@ fn draw_search(
             match ctl.perform(verb, &mut runner) {
                 Ok(()) if verb != Command::TogglePin => *hide = true,
                 Ok(()) => {}
-                Err(e) => ctl.state.notice = Some(e.to_string()),
+                Err(e) => ctl.state.set_notice(e.to_string(), true),
             }
         }
     }
@@ -466,7 +770,7 @@ fn draw_search(
     });
     if run_search {
         if let Err(e) = ctl.search() {
-            ctl.state.notice = Some(e.to_string());
+            ctl.state.set_notice(e.to_string(), true);
         }
         // A new result list is a new page: the selection appears on it, it does not travel.
         motion.snap(ctl.state.selected);
@@ -496,12 +800,19 @@ fn draw_search(
         .max_height(list_h)
         .auto_shrink(false)
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             if let Some(t) = ctl.state.empty_text().filter(|_| ctl.index_ready()) {
                 ui.colored_label(c(theme::active().muted), t);
             }
             if !ctl.state.results.is_empty() {
                 let origin = ui.cursor().min;
-                let y = origin.y + motion.selection(now) * ROW_HEIGHT;
+                let selection = motion.selection(now);
+                let header_offset = (0..ctl.state.results.len())
+                    .filter(|&i| starts_smart_section(&ctl.state.results, i))
+                    .map(|i| (selection - (i as f32 - 1.0)).clamp(0.0, 1.0))
+                    .sum::<f32>()
+                    * MATCH_HEADER_HEIGHT;
+                let y = origin.y + selection * ROW_HEIGHT + header_offset;
                 let row_rect = egui::Rect::from_min_size(
                     egui::pos2(origin.x, y),
                     Vec2::new(ui.available_width(), ROW_HEIGHT),
@@ -509,6 +820,9 @@ fn draw_search(
                 paint_selection(ui, row_rect, motion.entrance(now));
             }
             for (i, row) in ctl.state.results.iter().enumerate() {
+                if starts_smart_section(&ctl.state.results, i) {
+                    draw_smart_header(ui);
+                }
                 let selected = i == ctl.state.selected;
                 let pinned = ctl.state.is_pinned(row);
                 let (rect, resp) = ui.allocate_exact_size(
@@ -545,7 +859,7 @@ fn draw_search(
             let mut runner = super::runner();
             match ctl.perform(Command::Open, &mut runner) {
                 Ok(()) => *hide = true,
-                Err(e) => ctl.state.notice = Some(e.to_string()),
+                Err(e) => ctl.state.set_notice(e.to_string(), true),
             }
         }
     }
@@ -575,7 +889,28 @@ fn draw_search(
     }
 }
 
-fn draw_settings(ui: &mut egui::Ui, ctl: &mut PaletteController) -> Option<UiMsg> {
+fn starts_smart_section(rows: &[QueryResultRow], i: usize) -> bool {
+    rows[i].match_kind == MatchKind::Smart
+        && (i == 0 || rows[i - 1].match_kind == MatchKind::Literal)
+}
+
+fn draw_smart_header(ui: &mut egui::Ui) {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), MATCH_HEADER_HEIGHT),
+        Sense::hover(),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "Close matches",
+        FontId::proportional(12.0),
+        c(theme::active().muted),
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Close matches"));
+}
+
+fn draw_settings(ui: &mut egui::Ui, ctl: &mut PaletteController, maximized: bool) -> Option<UiMsg> {
     let t = theme::active();
     egui::ScrollArea::vertical()
         .id_salt("settings")
@@ -583,22 +918,20 @@ fn draw_settings(ui: &mut egui::Ui, ctl: &mut PaletteController) -> Option<UiMsg
         .show(ui, |ui| {
             let mut action = None;
             ui.heading("Appearance");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mut family = ctl.config.config.theme_family;
                 ui.label("Theme family");
-                egui::ComboBox::from_id_salt("theme-family")
-                    .selected_text(family.name())
-                    .show_ui(ui, |ui| {
-                        for choice in ThemeFamily::ALL {
-                            ui.selectable_value(&mut family, choice, choice.name());
-                        }
-                    });
+                for choice in ThemeFamily::ALL {
+                    if choice_button(ui, choice.name(), family == choice, 13.0).clicked() {
+                        family = choice;
+                    }
+                }
                 if family != ctl.config.config.theme_family {
                     let result = ctl.set_theme_family(family);
                     show_settings_error(ctl, result);
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mut setting = ctl.config.config.theme;
                 ui.label("Color mode");
                 for (choice, label) in [
@@ -606,11 +939,41 @@ fn draw_settings(ui: &mut egui::Ui, ctl: &mut PaletteController) -> Option<UiMsg
                     (ThemeSetting::Dark, "Dark"),
                     (ThemeSetting::Light, "Light"),
                 ] {
-                    ui.selectable_value(&mut setting, choice, label);
+                    if choice_button(ui, label, setting == choice, 13.0).clicked() {
+                        setting = choice;
+                    }
                 }
                 if setting != ctl.config.config.theme {
                     let result = ctl.set_theme(setting);
                     show_settings_error(ctl, result);
+                }
+            });
+
+            ui.separator();
+            ui.heading("Window size");
+            ui.horizontal_wrapped(|ui| {
+                let cfg = &ctl.config.config;
+                let current = (cfg.window_width, cfg.window_height);
+                for (width, height, label) in [
+                    (680, 480, "Compact (680×480)"),
+                    (860, 580, "Standard (860×580)"),
+                    (1080, 700, "Wide (1080×700)"),
+                ] {
+                    let selected = !maximized && current == (width, height);
+                    if choice_button(ui, label, selected, 13.0).clicked() {
+                        action = Some(UiMsg::SetWindowSize {
+                            width,
+                            height,
+                            maximized: false,
+                        });
+                    }
+                }
+                if choice_button(ui, "Maximized", maximized, 13.0).clicked() {
+                    action = Some(UiMsg::SetWindowSize {
+                        width: current.0,
+                        height: current.1,
+                        maximized: true,
+                    });
                 }
             });
 
@@ -638,28 +1001,29 @@ fn draw_settings(ui: &mut egui::Ui, ctl: &mut PaletteController) -> Option<UiMsg
                 field.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Global hotkey")
                 });
-                if compact_button(ui, "Apply", t.accent).clicked() {
+                if control_button(ui, "Apply", t.accent).clicked() {
                     let raw = ctl.state.hotkey_draft.clone();
                     match ctl.set_hotkey(&raw) {
                         Ok(binding) => {
-                            ctl.state.notice = None;
                             action = Some(UiMsg::Rebind(binding));
                         }
-                        Err(error) => ctl.state.notice = Some(error.to_string()),
+                        Err(error) => ctl.state.set_notice(error.to_string(), true),
                     }
                 }
             });
 
             ui.separator();
             ui.heading("Updates");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mut mode = ctl.config.config.update_check;
                 for (choice, label) in [
                     (UpdateCheckMode::Daily, "Daily"),
                     (UpdateCheckMode::Weekly, "Weekly"),
                     (UpdateCheckMode::Off, "Off"),
                 ] {
-                    ui.selectable_value(&mut mode, choice, label);
+                    if choice_button(ui, label, mode == choice, 13.0).clicked() {
+                        mode = choice;
+                    }
                 }
                 if mode != ctl.config.config.update_check {
                     let result = ctl.set_update_policy(mode);
@@ -667,7 +1031,7 @@ fn draw_settings(ui: &mut egui::Ui, ctl: &mut PaletteController) -> Option<UiMsg
                 }
                 if ui
                     .add_enabled_ui(!ctl.manual_update_pending(), |ui| {
-                        compact_button(ui, "Check now", t.accent)
+                        control_button(ui, "Check now", t.accent)
                     })
                     .inner
                     .clicked()
@@ -706,18 +1070,10 @@ fn draw_settings(ui: &mut egui::Ui, ctl: &mut PaletteController) -> Option<UiMsg
             ui.separator();
             ui.heading("Index");
             draw_index_banner(ui, ctl, true);
-            ui.horizontal(|ui| {
-                if compact_button(ui, "Open config file", t.text).clicked() {
-                    let result = open_config_file(&ctl.paths.config);
-                    show_settings_error(ctl, result);
-                }
-                if compact_button(ui, "Quit Tachyon", t.text).clicked() {
-                    action = Some(UiMsg::Quit);
-                }
-                if compact_button(ui, "Back to search", t.text).clicked() {
-                    set_settings_open(ctl, false);
-                }
-            });
+            if control_button(ui, "Open config file", t.text).clicked() {
+                let result = open_config_file(&ctl.paths.config);
+                show_settings_error(ctl, result);
+            }
             action
         })
         .inner
@@ -730,14 +1086,19 @@ fn setting_checkbox(
     ctl: &mut PaletteController,
     set: fn(&mut PaletteController, bool) -> tachyon_core::exit::Result<()>,
 ) {
-    if ui.checkbox(&mut value, label).changed() {
+    if ui
+        .checkbox(&mut value, egui::RichText::new(label).size(13.0))
+        .changed()
+    {
         let result = set(ctl, value);
         show_settings_error(ctl, result);
     }
 }
 
 fn show_settings_error(ctl: &mut PaletteController, result: tachyon_core::exit::Result<()>) {
-    ctl.state.notice = result.err().map(|error| error.to_string());
+    if let Err(error) = result {
+        ctl.state.set_notice(error.to_string(), true);
+    }
 }
 
 fn open_config_file(path: &std::path::Path) -> tachyon_core::exit::Result<()> {
@@ -761,7 +1122,7 @@ fn open_config_file(path: &std::path::Path) -> tachyon_core::exit::Result<()> {
 
 fn draw_index_banner(ui: &mut egui::Ui, ctl: &mut PaletteController, settings: bool) {
     let t = theme::active();
-    match ctl.indexer.state() {
+    match ctl.index_job_state() {
         IndexJobState::Indexing { attempt, detail } => {
             ui.colored_label(c(t.accent), format!("{detail}… (attempt {attempt})"));
         }
@@ -773,8 +1134,8 @@ fn draw_index_banner(ui: &mut egui::Ui, ctl: &mut PaletteController, settings: b
             ui.add(egui::Label::new(egui::RichText::new(&message).color(c(t.lining))).truncate())
                 .on_hover_text(message);
             ui.horizontal(|ui| {
-                if compact_button(ui, "Retry indexing", t.accent).clicked() {
-                    ctl.start_indexing();
+                if control_button(ui, "Retry indexing", t.accent).clicked() {
+                    ctl.retry_indexing();
                 }
                 if let Some(deadline) = next_retry_at {
                     let seconds = (deadline - chrono::Utc::now().timestamp()).max(0);
@@ -793,7 +1154,7 @@ fn draw_index_banner(ui: &mut egui::Ui, ctl: &mut PaletteController, settings: b
                     } else {
                         "Index now"
                     };
-                    if compact_button(ui, label, t.accent).clicked() {
+                    if control_button(ui, label, t.accent).clicked() {
                         ctl.start_indexing();
                     }
                 });
@@ -829,20 +1190,17 @@ fn draw_update_footer(ui: &mut egui::Ui, ctl: &mut PaletteController) {
     } else {
         "Retry".into()
     };
-    if compact_button(ui, action, theme.accent).clicked() {
+    if control_button(ui, action, theme.accent).clicked() {
         ctl.start_one_click_update();
         ui.ctx().request_repaint();
     }
-    ui.hyperlink_to(
-        egui::RichText::new("Notes").small(),
-        avail.release_url.as_str(),
-    );
-    if compact_button(ui, "x", theme.muted)
-        .on_hover_text("Dismiss update")
-        .clicked()
-    {
+    if control_button(ui, "Notes", theme.text).clicked() {
+        ui.ctx()
+            .open_url(egui::OpenUrl::new_tab(&avail.release_url));
+    }
+    if icon_button(ui, "×", "Dismiss update").clicked() {
         if let Err(err) = ctl.dismiss_available_update() {
-            ctl.state.notice = Some(err.to_string());
+            ctl.state.set_notice(err.to_string(), true);
         }
         return;
     }
@@ -860,15 +1218,38 @@ fn draw_update_footer(ui: &mut egui::Ui, ctl: &mut PaletteController) {
     }
 }
 
-fn compact_button(ui: &mut egui::Ui, label: impl Into<String>, color: Rgb) -> egui::Response {
-    let theme = theme::active();
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).color(c(color)))
-            .small()
-            .fill(c(theme.panel_2))
-            .stroke(Stroke::new(1.0_f32, c(theme.line))),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+fn set_control_spacing(ui: &mut egui::Ui) {
+    let spacing = ui.spacing_mut();
+    spacing.button_padding = Vec2::new(12.0, 6.0);
+    spacing.interact_size.y = BUTTON_HEIGHT;
+}
+
+fn button(label: impl Into<String>, color: Rgb, size: f32) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(label).size(size).color(c(color)))
+        .min_size(Vec2::new(0.0, BUTTON_HEIGHT))
+        .fill(c(theme::active().panel_2))
+        .corner_radius(4_u8)
+}
+
+fn control_button(ui: &mut egui::Ui, label: impl Into<String>, color: Rgb) -> egui::Response {
+    ui.add(button(label, color, 13.0))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn choice_button(ui: &mut egui::Ui, label: &str, selected: bool, size: f32) -> egui::Response {
+    let t = theme::active();
+    let color = if selected { t.accent } else { t.text };
+    ui.add(button(label, color, size).selected(selected))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn icon_button(ui: &mut egui::Ui, glyph: &str, tooltip: &str) -> egui::Response {
+    let response = ui
+        .add(button(glyph, theme::active().text, 14.0).min_size(Vec2::new(36.0, BUTTON_HEIGHT)))
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
+    response
 }
 
 fn drag_out_if_needed(ui: &egui::Ui, resp: &egui::Response, row: &QueryResultRow) {

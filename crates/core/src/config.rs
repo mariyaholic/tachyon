@@ -8,10 +8,12 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use toml::{Spanned, Table, Value};
 
+use crate::disks::DiskDecision;
 use crate::exit::{Error, Result};
 use crate::update::UpdateCheckMode;
 
@@ -61,6 +63,11 @@ pub struct Config {
     pub default_excludes: bool,
     pub show_hidden: bool,
     pub hide_on_blur: bool,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub window_maximized: bool,
+    pub auto_index_new_disks: bool,
+    pub disk_policies: BTreeMap<String, DiskDecision>,
     pub roots: Vec<String>,
     pub walk_removable: bool,
     pub follow_links: bool,
@@ -86,6 +93,11 @@ impl Default for Config {
             default_excludes: true,
             show_hidden: false,
             hide_on_blur: false,
+            window_width: 860,
+            window_height: 580,
+            window_maximized: false,
+            auto_index_new_disks: false,
+            disk_policies: BTreeMap::new(),
             roots: Vec::new(),
             walk_removable: false,
             follow_links: false,
@@ -104,12 +116,17 @@ impl Default for Config {
 }
 
 /// Every supported config key.
-pub const KNOWN_KEYS: [&str; 17] = [
+pub const KNOWN_KEYS: [&str; 22] = [
     "hotkey",
     "excludes",
     "default_excludes",
     "show_hidden",
     "hide_on_blur",
+    "window_width",
+    "window_height",
+    "window_maximized",
+    "auto_index_new_disks",
+    "disks",
     "roots",
     "walk_removable",
     "follow_links",
@@ -146,6 +163,11 @@ impl Config {
                 "default_excludes" => cfg.default_excludes = want_bool(key, value)?,
                 "show_hidden" => cfg.show_hidden = want_bool(key, value)?,
                 "hide_on_blur" => cfg.hide_on_blur = want_bool(key, value)?,
+                "window_width" => cfg.window_width = want_u32(key, value)?,
+                "window_height" => cfg.window_height = want_u32(key, value)?,
+                "window_maximized" => cfg.window_maximized = want_bool(key, value)?,
+                "auto_index_new_disks" => cfg.auto_index_new_disks = want_bool(key, value)?,
+                "disks" => cfg.disk_policies = parse_disk_policies(value)?,
                 "roots" => cfg.roots = want_strings(key, value)?,
                 "walk_removable" => cfg.walk_removable = want_bool(key, value)?,
                 "follow_links" => cfg.follow_links = want_bool(key, value)?,
@@ -227,6 +249,40 @@ fn want_uint(key: &str, v: &Value) -> Result<u64> {
         .ok_or_else(|| type_err(key, "a non-negative integer"))
 }
 
+fn want_u32(key: &str, v: &Value) -> Result<u32> {
+    u32::try_from(want_uint(key, v)?).map_err(|_| type_err(key, "an integer at most 4294967295"))
+}
+
+fn parse_disk_policies(value: &Value) -> Result<BTreeMap<String, DiskDecision>> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| type_err("disks", "a table"))?;
+    let mut policies = BTreeMap::new();
+    for (key, value) in table {
+        let letter = disk_letter(key)?;
+        let decision = value
+            .as_str()
+            .and_then(DiskDecision::parse)
+            .ok_or_else(|| type_err(&format!("disks.{key}"), "yes, no, or later"))?;
+        if policies.insert(letter.clone(), decision).is_some() {
+            return Err(Error::Cli(format!(
+                "invalid config: duplicate drive {letter}"
+            )));
+        }
+    }
+    Ok(policies)
+}
+
+fn disk_letter(key: &str) -> Result<String> {
+    match key.as_bytes() {
+        [letter] if letter.is_ascii_alphabetic() => Ok(key.to_ascii_uppercase()),
+        _ => Err(type_err(
+            &format!("disks.{key}"),
+            "a drive letter from A to Z",
+        )),
+    }
+}
+
 fn want_strings(key: &str, v: &Value) -> Result<Vec<String>> {
     let arr = v
         .as_array()
@@ -304,11 +360,21 @@ pub fn set_key_in_text(text: &str, key: &str, literal: &str) -> String {
     } else {
         Value::String(key.to_owned()).to_string()
     };
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let newline = newline_in(text);
     format!("{key} = {literal}{newline}{text}")
 }
 
-fn write_toml_key(path: &Path, key: &str, literal: &str) -> Result<()> {
+fn newline_in(text: &str) -> &'static str {
+    if text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn update_config(path: &Path, edit: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let raw = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -320,12 +386,16 @@ fn write_toml_key(path: &Path, key: &str, literal: &str) -> Result<()> {
         }
     };
     let existing = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let updated = set_key_in_text(existing, key, literal);
+    let updated = edit(existing)?;
     Config::parse(&updated)?;
     replace_config(path, &updated).map_err(|source| Error::Io {
         context: "write config file",
         source,
     })
+}
+
+fn write_toml_key(path: &Path, key: &str, literal: &str) -> Result<()> {
+    update_config(path, |existing| Ok(set_key_in_text(existing, key, literal)))
 }
 
 fn replace_config(path: &Path, text: &str) -> io::Result<()> {
@@ -371,6 +441,65 @@ pub fn write_bool_key(path: &Path, key: &str, value: bool) -> Result<()> {
     write_toml_key(path, key, &literal)
 }
 
+/// Writes a top-level unsigned integer, creating the config file when needed.
+pub fn write_u32_key(path: &Path, key: &str, value: u32) -> Result<()> {
+    write_toml_key(path, key, &value.to_string())
+}
+
+/// Updates the policy for one drive and preserves the rest of the config text.
+pub fn write_disk_policy(path: &Path, letter: char, decision: DiskDecision) -> Result<()> {
+    let key = disk_letter(letter.encode_utf8(&mut [0; 4]))?;
+    let literal = format!("\"{}\"", decision.as_str());
+    update_config(path, |existing| {
+        set_disk_policy_in_text(existing, &key, &literal)
+    })
+}
+
+fn set_disk_policy_in_text(text: &str, key: &str, literal: &str) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct DiskSection {
+        disks: Option<Spanned<BTreeMap<String, Spanned<Value>>>>,
+    }
+
+    let section: DiskSection =
+        toml::from_str(text).map_err(|e| Error::Cli(format!("invalid config: {e}")))?;
+    let mut updated = text.to_owned();
+    let newline = newline_in(text);
+    let Some(disks) = section.disks else {
+        if !text.is_empty() && !text.ends_with('\n') {
+            updated.push_str(newline);
+        }
+        updated.push_str(&format!("[disks]{newline}{key} = {literal}{newline}"));
+        return Ok(updated);
+    };
+    if let Some((_, value)) = disks
+        .get_ref()
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+    {
+        updated.replace_range(value.span(), literal);
+        return Ok(updated);
+    }
+
+    let span = disks.span();
+    let assignment = format!("{key} = {literal}");
+    match text.as_bytes().get(span.start) {
+        Some(b'[') => {
+            if let Some(end) = text[span.end..].find('\n') {
+                updated.insert_str(span.end + end + 1, &format!("{assignment}{newline}"));
+            } else {
+                updated.push_str(&format!("{newline}{assignment}{newline}"));
+            }
+        }
+        Some(b'{') => {
+            let suffix = if disks.get_ref().is_empty() { " " } else { "," };
+            updated.insert_str(span.start + 1, &format!(" {assignment}{suffix}"));
+        }
+        _ => updated.insert_str(0, &format!("disks.{assignment}{newline}")),
+    }
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +511,9 @@ mod tests {
         assert!(cfg.default_excludes);
         assert!(!cfg.show_hidden);
         assert!(!cfg.hide_on_blur);
+        assert_eq!((cfg.window_width, cfg.window_height), (860, 580));
+        assert!(!cfg.window_maximized && !cfg.auto_index_new_disks);
+        assert!(cfg.disk_policies.is_empty());
     }
 
     #[test]
@@ -393,6 +525,10 @@ mod tests {
             default_excludes = false
             show_hidden = true
             hide_on_blur = true
+            window_width = 1200
+            window_height = 720
+            window_maximized = true
+            auto_index_new_disks = true
             roots = ["D:\\data"]
             walk_removable = true
             follow_links = true
@@ -401,6 +537,11 @@ mod tests {
             theme = "dark"
             autostart = true
             update_check = "weekly"
+
+            [disks]
+            d = "yes"
+            E = "no"
+            F = "later"
             "#,
         )
         .unwrap();
@@ -409,6 +550,16 @@ mod tests {
         assert!(!cfg.default_excludes && cfg.show_hidden && cfg.walk_removable);
         assert!(cfg.follow_links && cfg.autostart);
         assert!(cfg.hide_on_blur);
+        assert_eq!((cfg.window_width, cfg.window_height), (1200, 720));
+        assert!(cfg.window_maximized && cfg.auto_index_new_disks);
+        assert_eq!(
+            cfg.disk_policies,
+            BTreeMap::from([
+                ("D".into(), DiskDecision::Yes),
+                ("E".into(), DiskDecision::No),
+                ("F".into(), DiskDecision::Later),
+            ])
+        );
         assert!(!Config::parse("hide_on_blur = false").unwrap().hide_on_blur);
         assert_eq!(cfg.update_check, UpdateCheckMode::Weekly);
         assert_eq!(cfg.roots, vec![r"D:\data".to_string()]);
@@ -439,6 +590,15 @@ mod tests {
             "hotkey = 3",
             "show_hidden = \"yes\"",
             "hide_on_blur = \"yes\"",
+            "window_width = -1",
+            "window_height = 4294967296",
+            "window_maximized = 1",
+            "auto_index_new_disks = \"true\"",
+            "disks = []",
+            "[disks]\nD = 3",
+            "[disks]\nD = 'always'",
+            "[disks]\nDrive = 'yes'",
+            "[disks]\nD = 'yes'\nd = 'no'",
             "busy_timeout_ms = -1",
             "excludes = \"x\"",
             "theme = \"neon\"",
@@ -494,6 +654,91 @@ mod tests {
         write_bool_key(&path, "autostart", false).unwrap();
         assert!(!Config::load(&path).unwrap().autostart);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_u32_key_preserves_comments_and_top_level_scope() {
+        let dir = std::env::temp_dir().join(format!("tachyon-cfg-window-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tachyon.toml");
+        let raw = "# Window\r\nwindow_width = 860 # pixels\r\n[disks]\r\nD = 'yes'\r\n";
+        fs::write(&path, raw).unwrap();
+        write_u32_key(&path, "window_width", 1440).unwrap();
+        write_u32_key(&path, "window_height", u32::MAX).unwrap();
+        let width_updated = raw.replace("860", "1440");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("window_height = 4294967295\r\n{width_updated}")
+        );
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!((cfg.window_width, cfg.window_height), (1440, u32::MAX));
+        assert_eq!(cfg.disk_policies["D"], DiskDecision::Yes);
+        fs::remove_file(&path).unwrap();
+        write_u32_key(&path, "window_width", 1000).unwrap();
+        assert_eq!(Config::load(&path).unwrap().window_width, 1000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_disk_policy_creates_updates_and_preserves_config_text() {
+        let dir = std::env::temp_dir().join(format!("tachyon-cfg-disks-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tachyon.toml");
+        let _ = fs::remove_file(&path);
+        write_disk_policy(&path, 'd', DiskDecision::Yes).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[disks]\nD = \"yes\"\n");
+        let raw = "# My settings\r\nwindow_maximized = true\r\n[ \"disks\" ] # Drives\r\n'd' = 'yes' # work\r\n[other]\r\nD = 'untouched' # keep\r\n";
+        fs::write(&path, raw).unwrap();
+        write_disk_policy(&path, 'D', DiskDecision::No).unwrap();
+        write_disk_policy(&path, 'E', DiskDecision::Later).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            raw.replace("'yes'", "\"no\"")
+                .replace("# Drives\r\n", "# Drives\r\nE = \"later\"\r\n")
+        );
+        let cfg = Config::load(&path).unwrap();
+        assert!(cfg.window_maximized);
+        assert_eq!(cfg.disk_policies["D"], DiskDecision::No);
+        assert_eq!(cfg.disk_policies["E"], DiskDecision::Later);
+
+        let raw = "auto_index_new_disks = true\n# Extras\n[other]\nx = 1 # keep";
+        fs::write(&path, raw).unwrap();
+        write_disk_policy(&path, 'F', DiskDecision::Yes).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{raw}\n[disks]\nF = \"yes\"\n")
+        );
+        assert!(Config::load(&path).unwrap().auto_index_new_disks);
+
+        let raw = "window_height = 720\n[disks\n";
+        fs::write(&path, raw).unwrap();
+        assert!(write_disk_policy(&path, 'A', DiskDecision::Yes).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        assert!(write_disk_policy(&path, '1', DiskDecision::No).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_policy_edits_support_inline_and_dotted_tables() {
+        let cases = [
+            (
+                "disks = { D = 'yes' } # inline\n",
+                "disks = { E = \"no\", D = 'yes' } # inline\n",
+            ),
+            (
+                "disks.D = 'yes' # dotted\n",
+                "disks.E = \"no\"\ndisks.D = 'yes' # dotted\n",
+            ),
+            ("[disks] # empty", "[disks] # empty\nE = \"no\"\n"),
+        ];
+        for (raw, expected) in cases {
+            let updated = set_disk_policy_in_text(raw, "E", "\"no\"").unwrap();
+            assert_eq!(updated, expected);
+            assert_eq!(
+                Config::parse(&updated).unwrap().disk_policies["E"],
+                DiskDecision::No
+            );
+        }
     }
 
     #[test]

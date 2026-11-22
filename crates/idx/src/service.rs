@@ -49,9 +49,15 @@ pub fn query_service_state() -> ServiceState {
         if scm.is_null() {
             return ServiceState::Unknown;
         }
+        const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
         let svc = OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS);
         let state = if svc.is_null() {
-            ServiceState::NotInstalled
+            if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST)
+            {
+                ServiceState::NotInstalled
+            } else {
+                ServiceState::Unknown
+            }
         } else {
             let mut st: SERVICE_STATUS = std::mem::zeroed();
             let r = if QueryServiceStatus(svc, &mut st) == 0 {

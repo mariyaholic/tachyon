@@ -174,9 +174,9 @@ only (`service.rs:143,150`).
 
 | Place | Field |
 |---|---|
-| `palette.rs` `PaletteState` | `input`, `scope`, `results`, `selected`, `stale`, `more`, `total_hint`, `sizes_partial`, `pinned`, `history`, `history_cursor` (private), `status`, `notice` |
+| `palette.rs` `PaletteState` | `input`, `scope`, `results`, `selected`, `stale`, `more`, `total_hint`, `sizes_partial`, `pinned`, `history`, `history_cursor` (private), `status`, `active_tab`, `notice`, `notice_set_at`, `notice_is_error` |
 | `PaletteController` | `page`, `conn`, `programs`, `roots`, `service` |
-| `window/mod.rs` `PaletteApp` | `visible`, `shown_at`, `has_focused`, `pending_focus`, `pending_place`, `requery`, `hotkey_label`, `hide_requested` |
+| `window/mod.rs` `PaletteApp` | `visible`, `maximized`, `shown_at`, `has_focused`, `pending_focus`, `pending_place`, `requery`, `hotkey_label`, `hide_requested` |
 | `tachyon-ui.sqlite` | history, pins, launch frecency (`ui_db.rs`) |
 
 ### Window states
@@ -184,23 +184,35 @@ only (`service.rs:143,150`).
 | # | From | Event | To | Code |
 |---|---|---|---|---|
 | P1 | process start | `--background` | hidden, `visible = false` | `window/mod.rs:67-95` |
-| P2 | process start | no `--background` | shown, `on_show` run, focus and placement pending | `window/mod.rs:84-98` |
-| P3 | hidden | `UiMsg::Show` (hotkey or second launch) | `show`: `on_show`, scope set, rebind check, `visible = true`, `Visible(true)` command | `window/mod.rs:127,177-195` |
-| P4 | hidden | `UiMsg::HotkeyConflict` | notice set, then `show` | `window/mod.rs:129-132` |
-| P5 | shown | **Hide**, `Esc`, a verb, or a double-click | `hide_requested`, then `hide`: `visible = false`, `Visible(false)` | `window/mod.rs` |
+| P2 | process start | Launch in the foreground. | Tachyon starts in **Search**, runs `on_show`, and schedules focus and placement. | `window/mod.rs` `run` |
+| P3 | hidden | `UiMsg::Show` (hotkey or second launch) | `show` runs `on_show`, selects **Search**, sets the scope, checks the hotkey binding, and sends `Visible(true)`. | `window/mod.rs` `show` |
+| P4 | hidden | `UiMsg::HotkeyConflict` | Tachyon shows the palette and sets an error notice. | `window/mod.rs` `handle_message` |
+| P5 | shown | User clicks **Hide**, presses `Esc`, opens a result, or completes an action such as copying its path. | Tachyon sets `visible = false` and sends `Visible(false)`. | `window/mod.rs` `hide`, `window/ui.rs` |
 | P6 | shown | The window loses focus with `hide_on_blur = true`, `has_focused` set, and the focus request settled. | The palette hides. | `window/mod.rs` `PaletteApp::update` |
-| P7 | shown | `UiMsg::Show` | `show` again: input cleared, results cleared | `window/mod.rs:177` |
+| P7 | shown | `UiMsg::Show` | Tachyon returns to **Search** and clears the previous input and results. | `window/mod.rs` `show` |
 | P19 | hidden or shown | `UiMsg::Toggle` | The palette opens if hidden and hides if shown. | `window/mod.rs` |
 | P20 | hidden or shown | `UiMsg::OpenSettings` | Tachyon opens the palette if needed and displays Settings. | `window/mod.rs` |
 | P21 | hidden or shown | `UiMsg::ReindexNow` | Tachyon opens the palette if needed and requests a manual indexing run. | `window/mod.rs`, `indexer.rs` |
 | P22 | hidden or shown | `UiMsg::CheckUpdates` | Tachyon opens the palette if needed, displays Settings, and requests an immediate update check. | `window/mod.rs` |
-| P23 | hidden or shown | `UiMsg::Quit` | Tachyon exits. | `window/mod.rs` |
+| P23 | hidden or shown | `UiMsg::Quit` from the tray, the navbar's **Quit** button, or `Ctrl+Q` | Tachyon exits. | `window/mod.rs`, `window/ui.rs` |
+| P24 | shown | User clicks **Search**, **Disks**, or **Settings**. | Tachyon sets `ActiveTab` to the selected tab. | `window/ui.rs` `set_active_tab` |
+| P25 | shown | User presses `Ctrl+,`. | Tachyon opens **Settings** from **Search** or **Disks**, or returns to **Search** from **Settings**. | `window/ui.rs` `draw` |
+| P26 | restored or maximized | User clicks **Maximize / Restore**, presses `F11`, or double-clicks the empty part of the navbar. | Tachyon toggles `maximized` and sends `ViewportCommand::Maximized`. | `window/mod.rs` `toggle_maximized`, `window/ui.rs` `draw_navbar` |
+| P27 | shown | User selects a window size preset in **Settings**. | Tachyon saves the preset and applies its size or maximized state. | `window/mod.rs` `handle_message`, `palette.rs` `set_window_size` |
 
 The palette clears `has_focused` each time it opens and sets it when the window
 first receives focus. The focus request settles once `pending_focus` is clear
 and more than 400 ms have passed since the request. With `hide_on_blur = false`
 (the default), the palette stays open when the user switches windows and remains
 available from the taskbar and with `Alt+Tab`.
+
+### Notices
+
+When Tachyon sets a notice, it records the time and whether the notice reports
+an error. Tachyon shows the notice on the active tab. The user can click **×**
+to dismiss it or switch tabs and still see it. Tachyon clears non-error notices
+after 6 seconds and keeps error notices until the user dismisses them or a new
+notice replaces them. See `palette.rs` and `window/ui.rs`.
 
 ### Input, selection, paging, history, scope
 
@@ -214,7 +226,7 @@ available from the taskbar and with `Alt+Tab`.
 | P13 | `more` | `LoadMore` | `page += 1`, query with `offset = results.len()`, rows appended | `palette.rs:443-449,451-493` |
 | P14 | input empty, scope chip set | Backspace | `ClearScope`, requery | `palette.rs:297`, `ui.rs` |
 | P15 | any | `show` with a scope | chip set from the Explorer folder, or cleared when none | `window/mod.rs:179`, `palette.rs:552` |
-| P16 | any | query or verb error | `notice` set; stays until the next `on_show` | `ui.rs` (draw) |
+| P16 | any | query or verb error | Tachyon sets an error notice. | `window/ui.rs` `draw_search` |
 | P17 | shown | settings hotkey differs from `hotkey_label` | rebind slot filled, hotkey thread woken (on next `show`) | `window/mod.rs:180-186` |
 | P18 | hidden | `show` | `pending_focus`: `acquire_focus` plus `ViewportCommand::Focus` on the next frame | `window/mod.rs:136-141` |
 
@@ -394,3 +406,25 @@ the manager sets a retry deadline and returns to `Indexing` when it expires.
 The manager stops after three attempts, before it reaches the 45 s delay. When
 no attempt is running, a manual request clears the retry deadline and starts
 immediately at attempt 1. See `crates/app/src/indexer.rs`.
+
+## 12. Per-disk indexing policy
+
+The palette discovers fixed drives when it opens. When it manages indexing on
+a fresh Windows setup, it starts with the system drive. In **Search**, it
+prompts for one undecided drive at a time in drive-letter order. After each
+**Yes**, **No**, or **Later**, it moves to the next undecided drive. See
+`crates/core/src/disks.rs` for ordering and decisions and
+`crates/app/src/palette.rs` for the indexing queue.
+
+| Choice in the prompt | Result |
+|---|---|
+| **Yes** | Tachyon saves `"yes"` under `[disks]` in `tachyon.toml` and queues the drive for indexing. |
+| **No** | Tachyon saves `"no"` under `[disks]` and skips the drive. |
+| **Later** | Tachyon skips the drive for this session and can ask again the next time it starts. |
+| **Always** | Tachyon saves `auto_index_new_disks = true` and queues the remaining undecided drives, including the current one. It keeps existing choices. |
+
+Use **Disks** to save a new `"yes"`, `"no"`, or `"later"` choice for a drive
+or change **Always index new disks**. The system drive defaults to **Yes**.
+The palette applies saved choices and session deferrals before automatic
+indexing. The optional Windows service discovers volumes through its own
+supervisor.

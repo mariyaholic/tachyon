@@ -124,16 +124,73 @@ impl<'a> FuzzyTerm<'a> {
         if is_subsequence_of(word_initials(name).into_iter(), &self.chars) {
             return Some(MatchTier::Acronym);
         }
+        let stem = folded_name
+            .rsplit_once('.')
+            .filter(|(stem, _)| !stem.is_empty())
+            .map_or(folded_name, |(stem, _)| stem);
         let edits = match self.chars.len() {
             0..=3 => 0,
-            4..=6 => 1,
+            4..=7 => 1,
             _ => 2,
         };
-        if edits > 0 && matches_typo(name, folded_name, &self.chars, edits) {
+        if edits > 0 && matches_typo(name, stem, &self.chars, edits) {
             return Some(MatchTier::Typo);
         }
-        is_subsequence_of(folded_name.chars(), &self.chars).then_some(MatchTier::Subsequence)
+        (self.chars.len() * 2 >= stem.chars().count()
+            && is_subsequence_of(folded_name.chars(), &self.chars))
+        .then_some(MatchTier::Subsequence)
     }
+}
+
+/// Recognizes common extensions in folded query terms.
+pub fn is_common_extension(term: &str) -> bool {
+    matches!(
+        term,
+        "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "txt"
+            | "md"
+            | "csv"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "html"
+            | "css"
+            | "js"
+            | "ts"
+            | "rs"
+            | "py"
+            | "go"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "mp3"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "wav"
+            | "exe"
+            | "msi"
+            | "ps1"
+            | "bat"
+            | "sh"
+            | "log"
+            | "sql"
+            | "sqlite"
+    )
 }
 
 /// Initial letters of words separated by punctuation, case changes or digits.
@@ -172,14 +229,19 @@ fn is_subsequence_of(mut hay: impl Iterator<Item = char>, q: &[char]) -> bool {
     q.iter().all(|&qc| hay.any(|h| h == qc))
 }
 
-fn matches_typo(name: &str, folded_name: &str, q: &[char], edits: usize) -> bool {
-    let stem = folded_name
-        .rsplit_once('.')
-        .filter(|(stem, _)| !stem.is_empty())
-        .map_or(folded_name, |(stem, _)| stem);
+fn matches_typo(name: &str, stem: &str, q: &[char], edits: usize) -> bool {
     let close = |s: &str| {
-        s.chars().count().abs_diff(q.len()) <= edits
-            && within_edit_distance(&s.chars().collect::<Vec<_>>(), q, edits)
+        let len = s.chars().count();
+        if len.abs_diff(q.len()) > edits {
+            return false;
+        }
+        let chars: Vec<_> = s.chars().collect();
+        if chars[0] != q[0] && (chars[0] != q[1] || chars[1] != q[0]) {
+            return false;
+        }
+        let distance = edit_distance(&chars, q, edits);
+        let max_len = len.max(q.len());
+        distance <= edits && (max_len - distance) * 100 >= max_len * 72
     };
     if close(stem) {
         return true;
@@ -197,7 +259,7 @@ fn matches_typo(name: &str, folded_name: &str, q: &[char], edits: usize) -> bool
     false
 }
 
-fn within_edit_distance(a: &[char], b: &[char], max: usize) -> bool {
+fn edit_distance(a: &[char], b: &[char], max: usize) -> usize {
     // Each row covers only columns at most `max` edits from the diagonal.
     const WIDTH: usize = 5;
     let outside = max + 1;
@@ -242,7 +304,7 @@ fn within_edit_distance(a: &[char], b: &[char], max: usize) -> bool {
         }
         rows[i % rows.len()] = row;
     }
-    rows[a.len() % rows.len()][b.len() + max - a.len()] <= max
+    rows[a.len() % rows.len()][b.len() + max - a.len()]
 }
 
 /// Per-candidate inputs to the comparator that do not live in `SearchHit`.
@@ -375,12 +437,18 @@ mod tests {
     }
 
     #[test]
-    fn subsequence_matches_letters_in_order() {
+    fn subsequence_requires_order_and_half_the_stem() {
         assert_eq!(
             score_fuzzy("kotonoha.png", "ktnh"),
             Some(MatchTier::Subsequence)
         );
         assert_eq!(score_fuzzy("kotonoha.png", "hnk"), None);
+        assert_eq!(score_fuzzy("kotonoha.png", "knh"), None);
+        assert_eq!(score_fuzzy("αβγδεζη.txt", "αγζ"), None);
+        assert_eq!(
+            score_fuzzy("αβγδεζη.txt", "αγδζ"),
+            Some(MatchTier::Subsequence)
+        );
         assert_eq!(score_fuzzy("abc", "a"), Some(MatchTier::Prefix));
         assert_eq!(score_fuzzy("xbc", "a"), None);
     }
@@ -415,15 +483,14 @@ mod tests {
             Some(MatchTier::WordStart)
         );
         for (name, query) in [
-            ("my_budget_2025.xlsx", "my bud"),
-            ("my_budget_2025.xlsx", "mb25"),
             ("my_budget_2025.xlsx", "budget2025"),
             ("package.json", "pkgjs"),
             ("README.md", "rmd"),
-            ("tachyon", "tyn"),
         ] {
             assert_eq!(score_fuzzy(name, query), Some(MatchTier::Subsequence));
         }
+        assert_eq!(score_fuzzy("my_budget_2025.xlsx", "mb25"), None);
+        assert_eq!(score_fuzzy("tachyon", "tyn"), None);
     }
 
     #[test]
@@ -434,9 +501,10 @@ mod tests {
             ("openDocument.txt", "documnt"),
             ("resume.pdf", "resumex"),
             ("resume.pdf", "resune"),
+            ("resume.pdf", "ersume"),
             ("document", "doxumemt"),
-            ("yacdefgh", "axycdefgh"),
-            ("axycdefgh", "yacdefgh"),
+            ("zyacdefgh", "zaxycdefgh"),
+            ("zaxycdefgh", "zyacdefgh"),
         ] {
             assert_eq!(
                 score_fuzzy(name, query),
@@ -446,6 +514,9 @@ mod tests {
         }
         assert_eq!(score_fuzzy("resume.pdf", "remune"), None);
         assert_eq!(score_fuzzy("resume.pdf", "xsu"), None);
+        assert_eq!(score_fuzzy("bat", "cat"), None);
+        assert_eq!(score_fuzzy("resume.pdf", "xesume"), None);
+        assert_eq!(score_fuzzy("document", "documxt"), None);
     }
 
     #[test]

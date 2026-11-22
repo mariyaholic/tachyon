@@ -4,6 +4,7 @@ pub mod access;
 pub mod attrs;
 pub mod config;
 pub mod db;
+pub mod disks;
 pub mod excludes;
 pub mod exit;
 pub mod fold;

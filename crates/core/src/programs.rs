@@ -12,7 +12,7 @@ use crate::db::{list_volumes, map_sqlite_err, VolumeRow};
 use crate::exit::Result;
 use crate::fold;
 use crate::paths::join_child_path;
-use crate::query::QueryResultRow;
+use crate::query::{MatchKind, QueryResultRow};
 
 pub const PROGRAM_EXTS: [&str; 5] = ["lnk", "exe", "appref-ms", "bat", "cmd"];
 
@@ -213,6 +213,7 @@ fn collect(
                     size,
                     mtime,
                     attrs,
+                    match_kind: MatchKind::Literal,
                 });
                 if out.len() >= MAX_PROGRAMS {
                     return Ok(());

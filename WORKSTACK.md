@@ -81,5 +81,11 @@
 - Verify: `cargo fmt --all --check` (pass), `cargo clippy --workspace --all-targets --offline -- -D warnings` (pass, 0 warnings), `cargo test --workspace --offline` (pass: 91+2+24+8+102+54 = 281 passed, 2 ignored nightly benchmarks); Windows MSVC build runs in GitHub Actions CI
 - Blockers: none
 
+### navbar-smart-search-disks (open)
 
-
+- From→To: codex.impl → codex.tower
+- Done: Passes 1 and 2 added the navbar, window size presets, Smart Search, per-disk indexing, and dismissible notices for v1.2.0. Pass 3 documented the controls, settings, and state transitions.
+- Next: Capture Windows screenshots of the navbar in each window preset, Search with five literal hits and with a **Close matches** divider, sequential drive prompts and the **Disks** tab, and notices before and after dismissal or expiry. Check the window shortcuts, free resizing, and drive choice persistence in the running app.
+- Files: `README.md`, `docs/settings.md`, `docs/state-machines.md`, `WORKSTACK.md`.
+- Verify: `git diff --check`, `cargo fmt --all --check`, and workspace Clippy passed on Linux. The workspace tests passed 299 tests and reported 2 ignored.
+- Blockers: Screenshot review needs a Windows session with multiple fixed drives.

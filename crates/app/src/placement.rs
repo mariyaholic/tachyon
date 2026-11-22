@@ -26,20 +26,34 @@ impl Rect {
 }
 
 /// Palette size in logical pixels.
-pub const LOGICAL_WIDTH: f32 = 680.0;
-pub const LOGICAL_HEIGHT: f32 = 440.0;
+pub const LOGICAL_WIDTH: f32 = 860.0;
+pub const LOGICAL_HEIGHT: f32 = 580.0;
 
-/// Top-left corner in physical pixels for a window of `logical` size on a monitor whose work
-/// area is `work` and whose DPI scale is `scale` (1.0 at 96 dpi). The window is clamped so it
-/// stays inside the work area.
+/// Returns the top-left corner in physical pixels at the monitor's DPI scale (1.0 at 96 DPI).
 pub fn place(work: Rect, logical: (f32, f32), scale: f32) -> (i32, i32) {
-    let w = (logical.0 * scale).round() as i32;
-    let h = (logical.1 * scale).round() as i32;
-    let x = work.left + (work.width() - w) / 2;
-    let y = work.top + work.height() / 4;
-    let x = x.clamp(work.left, (work.right - w).max(work.left));
-    let y = y.clamp(work.top, (work.bottom - h).max(work.top));
-    (x, y)
+    let rect = place_scaled(work, logical, scale);
+    (rect.left, rect.top)
+}
+
+/// Returns a physical-pixel rectangle sized to fit the monitor's work area.
+pub fn place_window_rect(work_area: Rect, dpi: u32, logical_w: f32, logical_h: f32) -> Rect {
+    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+    place_scaled(work_area, (logical_w, logical_h), scale)
+}
+
+fn place_scaled(work: Rect, logical: (f32, f32), scale: f32) -> Rect {
+    let width = work.width().max(0);
+    let height = work.height().max(0);
+    let w = ((logical.0 * scale).round() as i32).clamp(width.min(1), width);
+    let h = ((logical.1 * scale).round() as i32).clamp(height.min(1), height);
+    let left = work.left + (width - w) / 2;
+    let top = work.top + (height / 4).min(height - h);
+    Rect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
 }
 
 /// Index of the monitor containing the cursor, or the first monitor.
@@ -101,5 +115,13 @@ mod tests {
         };
         let (x, y) = place(tiny, (680.0, 440.0), 1.0);
         assert_eq!((x, y), (100, 50));
+        assert_eq!(place_window_rect(tiny, 144, 860.0, 580.0), tiny);
+    }
+
+    #[test]
+    fn configured_size_scales_to_monitor_dpi() {
+        let rect = place_window_rect(R1080, 144, 800.0, 600.0);
+        assert_eq!((rect.left, rect.top), (360, 140));
+        assert_eq!((rect.width(), rect.height()), (1200, 900));
     }
 }
