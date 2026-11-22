@@ -1,8 +1,11 @@
 //! Palette model (F13, F15, F18, F22, F27) and the controller that wires it to the index, the
 //! ui ledger and the verbs. Everything here is pure or testable without a window.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,14 +13,18 @@ use rusqlite::Connection;
 
 use tachyon_core::access::{platform_filter, AccessCache, PlatformProbe};
 use tachyon_core::config::{
-    write_bool_key, write_string_key, ConfigCache, ThemeFamily, ThemeSetting,
+    set_key_in_text, write_bool_key, write_disk_policy, write_string_key, Config, ConfigCache,
+    ThemeFamily, ThemeSetting,
 };
 use tachyon_core::db::{get_meta, list_volumes, open_readonly};
+use tachyon_core::disks::{effective_decision, next_disk_to_prompt, DiskDecision, DiskInfo};
 use tachyon_core::exit::{Error, Result};
 use tachyon_core::fold;
 use tachyon_core::paths::Paths;
 use tachyon_core::programs::{load_programs, roots as program_roots, ProgramEnv, ProgramRoot};
-use tachyon_core::query::{query_with, QueryContext, QueryFilter, QueryResponse, QueryResultRow};
+use tachyon_core::query::{
+    query_with, MatchKind, QueryContext, QueryFilter, QueryResponse, QueryResultRow,
+};
 use tachyon_core::refresh::{self, index_mark, IndexMark};
 use tachyon_core::ui_db::{query_key, UiLedger, LAUNCH_CANDIDATES};
 use tachyon_core::update::{AvailableUpdate, UpdateCheckMode, UpdateInstallPhase};
@@ -25,11 +32,12 @@ use tachyon_idx::service::ServiceState;
 
 use crate::actions::{execute_verb, Verb};
 use crate::hotkey::HotkeyBinding;
-use crate::indexer::{IndexJobState, IndexManager};
+use crate::indexer::{discover_fixed_disks, IndexJobState, IndexManager};
 use crate::update_check::UpdateCheckOutcome;
 
 /// Rows from the end of the loaded page at which the next page is requested.
 pub const LOAD_MORE_MARGIN: usize = 5;
+pub const NOTICE_DURATION: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -209,9 +217,20 @@ pub struct PaletteState {
     history_cursor: Option<usize>,
     pub status: IndexerStatus,
     pub notice: Option<String>,
+    pub notice_set_at: Option<Instant>,
+    pub notice_is_error: bool,
     pub available_update: Option<AvailableUpdate>,
-    pub settings_open: bool,
+    pub active_tab: ActiveTab,
+    pub disks: Vec<DiskInfo>,
     pub hotkey_draft: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveTab {
+    #[default]
+    Search,
+    Disks,
+    Settings,
 }
 
 impl Default for PaletteState {
@@ -233,14 +252,41 @@ impl Default for PaletteState {
                 offline: 0,
             },
             notice: None,
+            notice_set_at: None,
+            notice_is_error: false,
             available_update: None,
-            settings_open: false,
+            active_tab: ActiveTab::Search,
+            disks: Vec::new(),
             hotkey_draft: String::new(),
         }
     }
 }
 
 impl PaletteState {
+    pub fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.notice = Some(msg.into());
+        self.notice_set_at = Some(Instant::now());
+        self.notice_is_error = is_error;
+    }
+
+    pub fn clear_notice(&mut self) {
+        self.notice = None;
+        self.notice_set_at = None;
+        self.notice_is_error = false;
+    }
+
+    pub fn expire_notice_if_due(&mut self) -> bool {
+        if !self.notice_is_error
+            && self
+                .notice_set_at
+                .is_some_and(|set_at| set_at.elapsed() >= NOTICE_DURATION)
+        {
+            self.clear_notice();
+            return true;
+        }
+        false
+    }
+
     pub fn selected_result(&self) -> Option<&QueryResultRow> {
         self.results.get(self.selected)
     }
@@ -406,6 +452,10 @@ pub struct PaletteController {
     pub state: PaletteState,
     pub ledger: Option<UiLedger>,
     pub indexer: IndexManager,
+    session_later_disks: BTreeSet<String>,
+    queued_disks: BTreeSet<char>,
+    started_disks: BTreeSet<char>,
+    last_index_disk: Option<String>,
     last_index_finished_at: Option<i64>,
     index_ready: bool,
     conn: Option<Connection>,
@@ -438,6 +488,7 @@ impl PaletteController {
     pub fn new(paths: Paths, config: ConfigCache, env: ProgramEnv) -> Self {
         let ledger = UiLedger::open(&paths.ui_db).ok();
         let state = PaletteState {
+            disks: discover_fixed_disks(),
             hotkey_draft: config.config.hotkey.clone(),
             ..Default::default()
         };
@@ -447,6 +498,10 @@ impl PaletteController {
             state,
             ledger,
             indexer: IndexManager::new(),
+            session_later_disks: BTreeSet::new(),
+            queued_disks: BTreeSet::new(),
+            started_disks: BTreeSet::new(),
+            last_index_disk: None,
             last_index_finished_at: None,
             index_ready: false,
             conn: None,
@@ -483,6 +538,167 @@ impl PaletteController {
         write_bool_key(&self.paths.config, "hide_on_blur", enabled)?;
         self.config.config.hide_on_blur = enabled;
         Ok(())
+    }
+
+    pub fn set_window_size(&mut self, width: u32, height: u32, maximized: bool) -> Result<()> {
+        save_window_size(&self.paths.config, width, height, maximized)?;
+        let config = &mut self.config.config;
+        config.window_width = width;
+        config.window_height = height;
+        config.window_maximized = maximized;
+        Ok(())
+    }
+
+    pub fn pending_disk_prompt(&self) -> Option<DiskInfo> {
+        let config = &self.config.config;
+        next_disk_to_prompt(
+            &self.state.disks,
+            &config.disk_policies,
+            &self.session_later_disks,
+            config.auto_index_new_disks,
+        )
+    }
+
+    pub fn disk_decision(&self, disk: &DiskInfo) -> Option<DiskDecision> {
+        effective_decision(
+            disk,
+            &self.config.config.disk_policies,
+            &self.session_later_disks,
+            self.config.config.auto_index_new_disks,
+        )
+    }
+
+    pub fn decide_disk(&mut self, letter: char, decision: DiskDecision) -> Result<()> {
+        self.apply_disk_decision(letter, decision, decision != DiskDecision::Later)
+    }
+
+    pub fn save_disk_decision(&mut self, letter: char, decision: DiskDecision) -> Result<()> {
+        self.apply_disk_decision(letter, decision, true)
+    }
+
+    fn apply_disk_decision(
+        &mut self,
+        letter: char,
+        decision: DiskDecision,
+        persist: bool,
+    ) -> Result<()> {
+        let letter = letter.to_ascii_uppercase();
+        let Some(disk) = self.disk(letter) else {
+            return Err(Error::NotFound(format!("Drive {letter}: is unavailable.")));
+        };
+        let already_indexing = self.indexer.active_disk().as_deref() == Some(disk.root.as_str());
+        let key = letter.to_string();
+        if persist {
+            write_disk_policy(&self.paths.config, letter, decision)?;
+            self.session_later_disks.remove(&key);
+            self.config.config.disk_policies.insert(key, decision);
+        } else {
+            self.session_later_disks.insert(key);
+        }
+        if decision == DiskDecision::Yes {
+            if !already_indexing {
+                self.queued_disks.insert(letter);
+            }
+            self.start_queued_disk();
+        } else {
+            self.queued_disks.remove(&letter);
+        }
+        Ok(())
+    }
+
+    pub fn set_auto_index_new_disks(&mut self, enabled: bool) -> Result<()> {
+        write_bool_key(&self.paths.config, "auto_index_new_disks", enabled)?;
+        self.config.config.auto_index_new_disks = enabled;
+        self.queue_configured_disks();
+        self.start_queued_disk();
+        Ok(())
+    }
+
+    pub fn reindex_disk(&mut self, letter: char) -> bool {
+        let Some(disk) = self.disk(letter.to_ascii_uppercase()) else {
+            return false;
+        };
+        let root = disk.root.clone();
+        let letter = disk.letter.to_ascii_uppercase();
+        if !self.start_disk_index(&root, true) {
+            return false;
+        }
+        self.queued_disks.remove(&letter);
+        self.started_disks.insert(letter);
+        true
+    }
+
+    fn disk(&self, letter: char) -> Option<&DiskInfo> {
+        self.state
+            .disks
+            .iter()
+            .find(|disk| disk.letter.eq_ignore_ascii_case(&letter))
+    }
+
+    fn queue_configured_disks(&mut self) {
+        let volumes = self
+            .conn
+            .as_ref()
+            .and_then(|conn| list_volumes(conn).ok())
+            .unwrap_or_default();
+        let mut queued = BTreeSet::new();
+        for disk in &self.state.disks {
+            let letter = disk.letter.to_ascii_uppercase();
+            if self.disk_decision(disk) != Some(DiskDecision::Yes) {
+                continue;
+            }
+            let indexed = volumes.iter().any(|volume| {
+                volume.indexed_at.is_some()
+                    && volume
+                        .mount
+                        .trim_end_matches(['\\', '/'])
+                        .eq_ignore_ascii_case(disk.root.trim_end_matches(['\\', '/']))
+            });
+            if self.queued_disks.contains(&letter)
+                || (!indexed && !self.started_disks.contains(&letter))
+            {
+                queued.insert(letter);
+            }
+        }
+        self.queued_disks = queued;
+    }
+
+    fn start_queued_disk(&mut self) {
+        if matches!(
+            self.index_job_state(),
+            IndexJobState::Indexing { .. }
+                | IndexJobState::Failed {
+                    next_retry_at: Some(_),
+                    ..
+                }
+        ) {
+            return;
+        }
+        let Some(disk) = self
+            .state
+            .disks
+            .iter()
+            .find(|disk| {
+                self.queued_disks
+                    .contains(&disk.letter.to_ascii_uppercase())
+            })
+            .cloned()
+        else {
+            return;
+        };
+        let letter = disk.letter.to_ascii_uppercase();
+        self.queued_disks.remove(&letter);
+        self.started_disks.insert(letter);
+        self.start_disk_index(&disk.root, false);
+    }
+
+    fn start_disk_index(&mut self, root: &str, manual: bool) -> bool {
+        let started = self.indexer.trigger_disk(&self.paths.home, root, manual);
+        if started || matches!(self.indexer.state(), IndexJobState::Failed { .. }) {
+            self.last_index_disk = Some(root.to_owned());
+            self.last_index_finished_at = None;
+        }
+        started
     }
 
     pub fn set_autostart(&mut self, enabled: bool) -> Result<()> {
@@ -613,10 +829,11 @@ impl PaletteController {
             }) {
             Ok(_) => {
                 self.manual_update = Some(rx);
-                self.state.notice = Some("Checking for updates…".into());
+                self.state.set_notice("Checking for updates…", false);
             }
             Err(error) => {
-                self.state.notice = Some(format!("Could not start update check. {error}"))
+                self.state
+                    .set_notice(format!("Could not start update check. {error}"), true);
             }
         }
     }
@@ -629,24 +846,25 @@ impl PaletteController {
         let Some(rx) = &self.manual_update else {
             return;
         };
-        let notice = match rx.try_recv() {
+        let (notice, is_error) = match rx.try_recv() {
             Ok(Ok(outcome)) => {
                 if self.ledger.is_none() {
                     self.ledger = UiLedger::open(&self.paths.ui_db).ok();
                 }
                 self.refresh_available_update();
-                if outcome.latest <= outcome.current {
-                    "Tachyon is up to date".into()
+                let message = if outcome.latest <= outcome.current {
+                    format!("Tachyon v{} is up to date.", outcome.current)
                 } else {
-                    format!("Latest release is v{}", outcome.latest)
-                }
+                    format!("Latest release is v{}.", outcome.latest)
+                };
+                (message, false)
             }
-            Ok(Err(error)) => format!("Update check failed. {error}"),
+            Ok(Err(error)) => (format!("Update check failed. {error}"), true),
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => "Update check ended early".into(),
+            Err(mpsc::TryRecvError::Disconnected) => ("Update check ended early.".into(), true),
         };
         self.manual_update = None;
-        self.state.notice = Some(notice);
+        self.state.set_notice(notice, is_error);
     }
 
     pub fn update_install_phase(&self) -> UpdateInstallPhase {
@@ -689,18 +907,24 @@ impl PaletteController {
     /// Called each time the palette is shown: reloads settings when the file changed, reopens the
     /// read-only index, refreshes the program list, history and status.
     pub fn on_show(&mut self) {
-        self.state.notice = None;
+        self.state.expire_notice_if_due();
         if let Err(e) = self.config.reload_if_changed() {
-            self.state.notice = Some(format!("settings not reloaded: {e}"));
+            self.state
+                .set_notice(format!("Could not reload settings. {e}"), true);
         }
+        self.state.disks = discover_fixed_disks();
         self.state
             .hotkey_draft
             .clone_from(&self.config.config.hotkey);
         self.roots = program_roots(&self.env);
         self.reopen_index();
-        if self.conn.is_none() {
+        if self.conn.is_none()
+            && (!cfg!(windows) || !self.state.disks.iter().any(|disk| disk.is_system))
+        {
             self.indexer.maybe_auto_start(&self.paths.home, false);
         }
+        self.queue_configured_disks();
+        self.start_queued_disk();
         if let Some(l) = &self.ledger {
             self.state.history = l.history(200).unwrap_or_default();
         }
@@ -745,13 +969,67 @@ impl PaletteController {
 
     pub fn start_indexing(&mut self) {
         if self.indexer.trigger_manual(&self.paths.home) {
+            self.last_index_disk = None;
             self.last_index_finished_at = None;
         }
     }
 
+    pub fn retry_indexing(&mut self) {
+        if let Some(root) = self.last_index_disk.clone() {
+            let manual = matches!(
+                self.indexer.state(),
+                IndexJobState::Failed { manual: true, .. }
+            );
+            self.start_disk_index(&root, manual);
+        } else {
+            self.start_indexing();
+        }
+    }
+
+    pub fn index_job_state(&self) -> IndexJobState {
+        let mut state = self.indexer.state();
+        if let IndexJobState::Failed {
+            manual: false,
+            next_retry_at,
+            ..
+        } = &mut state
+        {
+            if self.last_index_disk.as_ref().is_some_and(|root| {
+                !self.state.disks.iter().any(|disk| {
+                    disk.root == *root && self.disk_decision(disk) == Some(DiskDecision::Yes)
+                })
+            }) {
+                *next_retry_at = None;
+            }
+        }
+        state
+    }
+
     pub fn poll_indexer(&mut self) -> bool {
-        self.indexer.poll_retry(&self.paths.home);
-        self.apply_index_job_state(self.indexer.state())
+        if matches!(
+            self.index_job_state(),
+            IndexJobState::Failed {
+                next_retry_at: Some(_),
+                ..
+            }
+        ) {
+            self.indexer.poll_retry(&self.paths.home);
+        }
+        let refreshed = self.apply_index_job_state(self.indexer.state());
+        self.start_queued_disk();
+        refreshed
+    }
+
+    pub fn index_poll_pending(&self) -> bool {
+        !self.queued_disks.is_empty()
+            || match self.index_job_state() {
+                IndexJobState::Indexing { .. } => true,
+                IndexJobState::Failed { next_retry_at, .. } => next_retry_at.is_some(),
+                IndexJobState::Succeeded { finished_at } => {
+                    self.last_index_finished_at != Some(finished_at)
+                }
+                IndexJobState::Idle => false,
+            }
     }
 
     fn apply_index_job_state(&mut self, state: IndexJobState) -> bool {
@@ -1010,7 +1288,67 @@ fn ledger_row(path: &str) -> QueryResultRow {
         size: None,
         mtime: None,
         attrs: 0,
+        match_kind: MatchKind::Literal,
     }
+}
+
+fn save_window_size(path: &Path, width: u32, height: u32, maximized: bool) -> Result<()> {
+    // Commit the three settings together so a failed write keeps the previous preset.
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+    fn save(path: &Path, width: u32, height: u32, maximized: bool) -> io::Result<()> {
+        let (raw, path, permissions) = match fs::read_to_string(path) {
+            Ok(raw) => {
+                let path = fs::canonicalize(path)?;
+                let permissions = fs::metadata(&path)?.permissions();
+                (raw, path, Some(permissions))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (String::new(), path.to_owned(), None)
+            }
+            Err(error) => return Err(error),
+        };
+        let existing = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let mut updated = existing.to_owned();
+        for (key, value) in [
+            ("window_width", width.to_string()),
+            ("window_height", height.to_string()),
+            ("window_maximized", maximized.to_string()),
+        ] {
+            updated = set_key_in_text(&updated, key, &value);
+        }
+        Config::parse(&updated).map_err(io::Error::other)?;
+        let (temp, mut file) = loop {
+            let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let temp =
+                path.with_file_name(format!(".tachyon-window-{}-{id}.tmp", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+            {
+                Ok(file) => break (temp, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let written = (|| {
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            file.write_all(updated.as_bytes())?;
+            file.sync_all()
+        })();
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+    save(path, width, height, maximized).map_err(|source| Error::Io {
+        context: "save window size",
+        source,
+    })
 }
 
 /// The folded key under which pins for the current input are stored.
@@ -1022,7 +1360,6 @@ pub fn pin_key_of(input: &str) -> String {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
-    use tachyon_core::config::Config;
     use tachyon_core::db::{open_writer, set_meta, upsert_volume};
 
     fn row(name: &str) -> QueryResultRow {
@@ -1184,6 +1521,180 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let conn = open_writer(&dir.join("sugu.sqlite"), 2000).unwrap();
         (dir, conn)
+    }
+
+    fn disk(letter: char, is_system: bool) -> DiskInfo {
+        DiskInfo {
+            letter,
+            root: format!("{letter}:\\"),
+            label: String::new(),
+            total_bytes: None,
+            is_system,
+        }
+    }
+
+    #[test]
+    fn decide_disk_persists_explicit_policy_and_keeps_prompt_later_for_the_session() {
+        let (dir, conn) = db("disk-policy");
+        drop(conn);
+        let paths = Paths::from_home(dir.clone());
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut ctl = PaletteController::new(paths, cfg, ProgramEnv::default());
+        ctl.state.disks = vec![disk('C', true), disk('D', false), disk('E', false)];
+
+        ctl.decide_disk('d', DiskDecision::Later).unwrap();
+        assert!(ctl.session_later_disks.contains("D"));
+        assert!(!ctl.paths.config.exists());
+
+        ctl.decide_disk('d', DiskDecision::No).unwrap();
+        assert!(!ctl.session_later_disks.contains("D"));
+        let saved = Config::load(&ctl.paths.config).unwrap();
+        assert_eq!(saved.disk_policies["D"], DiskDecision::No);
+        assert_eq!(
+            ctl.disk_decision(&ctl.state.disks[1]),
+            Some(DiskDecision::No)
+        );
+
+        ctl.save_disk_decision('e', DiskDecision::Later).unwrap();
+        let saved = Config::load(&ctl.paths.config).unwrap();
+        assert_eq!(saved.disk_policies["E"], DiskDecision::Later);
+        assert!(!ctl.session_later_disks.contains("E"));
+        assert!(ctl.decide_disk('q', DiskDecision::Yes).is_err());
+        assert_eq!(ctl.config.config.disk_policies, saved.disk_policies);
+
+        // An empty root keeps this policy test from starting an indexer process.
+        ctl.state.disks[1].root.clear();
+        ctl.decide_disk('d', DiskDecision::Later).unwrap();
+        assert!(ctl.session_later_disks.contains("D"));
+        ctl.decide_disk('d', DiskDecision::Yes).unwrap();
+        assert!(!ctl.session_later_disks.contains("D"));
+        let saved = Config::load(&ctl.paths.config).unwrap();
+        assert_eq!(saved.disk_policies["D"], DiskDecision::Yes);
+        assert_eq!(
+            ctl.disk_decision(&ctl.state.disks[1]),
+            Some(DiskDecision::Yes)
+        );
+
+        drop(ctl);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queues_the_system_disk_until_it_is_indexed() {
+        let (dir, conn) = db("queue-system-disk");
+        let paths = Paths::from_home(dir.clone());
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut ctl = PaletteController::new(paths, cfg, ProgramEnv::default());
+        ctl.state.disks = vec![disk('C', true)];
+
+        ctl.queue_configured_disks();
+        assert_eq!(ctl.queued_disks, BTreeSet::from(['C']));
+
+        ctl.queued_disks.clear();
+        ctl.reopen_index();
+        assert!(ctl.conn.is_some());
+        ctl.queue_configured_disks();
+        assert_eq!(ctl.queued_disks, BTreeSet::from(['C']));
+
+        ctl.queued_disks.clear();
+        let id = upsert_volume(&conn, r"C:\", None, "usn", None, None, "idle").unwrap();
+        conn.execute(
+            "UPDATE tachyon_volumes SET indexed_at = 1 WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        ctl.queue_configured_disks();
+        assert!(ctl.queued_disks.is_empty());
+
+        drop(ctl);
+        drop(conn);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_disk_prompt_advances_in_drive_order() {
+        let (dir, conn) = db("disk-prompt");
+        drop(conn);
+        let paths = Paths::from_home(dir.clone());
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut ctl = PaletteController::new(paths, cfg, ProgramEnv::default());
+        let (d, e, f) = (disk('D', false), disk('E', false), disk('F', false));
+        ctl.state.disks = vec![disk('Z', true), f.clone(), e.clone(), d.clone()];
+
+        assert_eq!(ctl.pending_disk_prompt(), Some(d));
+        ctl.decide_disk('D', DiskDecision::Later).unwrap();
+        assert_eq!(ctl.pending_disk_prompt(), Some(e));
+        ctl.decide_disk('E', DiskDecision::No).unwrap();
+        assert_eq!(ctl.pending_disk_prompt(), Some(f));
+        ctl.decide_disk('Z', DiskDecision::No).unwrap();
+        ctl.state.disks[1].root.clear();
+        ctl.reopen_index();
+        ctl.set_auto_index_new_disks(true).unwrap();
+        assert!(
+            Config::load(&ctl.paths.config)
+                .unwrap()
+                .auto_index_new_disks
+        );
+        assert!(ctl.started_disks.contains(&'F'));
+        assert_eq!(ctl.pending_disk_prompt(), None);
+
+        drop(ctl);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_window_size_saves_the_preset_and_maximized_state_together() {
+        let (dir, conn) = db("window-size");
+        drop(conn);
+        let paths = Paths::from_home(dir.clone());
+        fs::write(&paths.config, "# Keep this comment\n[disks]\nD = 'no'\n").unwrap();
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut ctl = PaletteController::new(paths, cfg, ProgramEnv::default());
+
+        for (width, height, maximized) in [(680, 480, false), (1080, 700, true)] {
+            ctl.set_window_size(width, height, maximized).unwrap();
+            let saved = Config::load(&ctl.paths.config).unwrap();
+            assert_eq!(saved.window_width, width);
+            assert_eq!(saved.window_height, height);
+            assert_eq!(saved.window_maximized, maximized);
+            assert_eq!(saved.disk_policies["D"], DiskDecision::No);
+            assert_eq!(saved, ctl.config.config);
+        }
+        assert!(fs::read_to_string(&ctl.paths.config)
+            .unwrap()
+            .contains("# Keep this comment\n[disks]\nD = 'no'\n"));
+
+        let previous = ctl.config.config.clone();
+        let malformed = "window_width = [";
+        fs::write(&ctl.paths.config, malformed).unwrap();
+        assert!(ctl.set_window_size(860, 580, false).is_err());
+        assert_eq!(ctl.config.config, previous);
+        assert_eq!(fs::read_to_string(&ctl.paths.config).unwrap(), malformed);
+
+        drop(ctl);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn expire_notice_if_due_clears_only_information_at_the_deadline() {
+        let mut state = PaletteState::default();
+        assert!(!state.expire_notice_if_due());
+        state.set_notice("Tachyon v1.2.0 is up to date.", false);
+        assert!(!state.expire_notice_if_due());
+        state.notice_set_at = Some(Instant::now() - NOTICE_DURATION);
+        assert!(state.expire_notice_if_due());
+        assert!(state.notice.is_none() && state.notice_set_at.is_none());
+
+        state.set_notice("The hotkey is already in use.", true);
+        state.notice_set_at = Some(Instant::now() - NOTICE_DURATION);
+        assert!(!state.expire_notice_if_due());
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("The hotkey is already in use.")
+        );
+        state.clear_notice();
+        assert!(state.notice.is_none() && state.notice_set_at.is_none());
+        assert!(!state.notice_is_error);
     }
 
     #[test]

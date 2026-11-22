@@ -1,7 +1,7 @@
 # Tachyon settings
 
-Edit settings in the built-in Settings panel. Press `Ctrl+,` or click **Settings** in the palette
-header to open it. You can also edit `tachyon.toml` next to `sugu.sqlite`
+Click the **Settings** tab or press `Ctrl+,` to edit window and app settings. Use **Disks** to
+change drive preferences. You can also edit `tachyon.toml` next to `sugu.sqlite`
 (`%LOCALAPPDATA%\uika\tachyon.toml` or `$UIKA_HOME/tachyon.toml`). The file and every key are
 optional. Each time you open the palette, Tachyon checks the file's modification time and reloads
 it if it changed. `tachyon-idx` reads the file when it starts.
@@ -13,6 +13,11 @@ not valid TOML stops the command with exit code 2 and names the key.
 |---|---|---|---|
 | `hotkey` | string | `"Ctrl+Alt+Space"` | Global hotkey. Modifiers `Ctrl`, `Alt`, `Shift`, `Win`; keys `A`-`Z`, `0`-`9`, `F1`-`F24`, `Space`. At least one modifier. `tachyon hotkey set Ctrl+Shift+K` rewrites this line. |
 | `hide_on_blur` | bool | `false` | Set to `true` to hide the palette when it loses focus. With `false`, the palette stays open and you can return to it from the taskbar or with `Alt+Tab`. |
+| `window_width` | integer | `860` | Width of the restored palette in logical pixels. |
+| `window_height` | integer | `580` | Height of the restored palette in logical pixels. |
+| `window_maximized` | bool | `false` | Start the palette maximized when `true`. |
+| `auto_index_new_disks` | bool | `false` | Index undecided fixed drives automatically when `true`. |
+| `[disks]` | table | empty | Use a drive letter as the key and `"yes"`, `"no"`, or `"later"` as its value. |
 | `excludes` | list of strings | `[]` | Glob patterns (`*`, `?`) matched against the entry name and the full path. A match drops the entry and everything below it at index time. |
 | `default_excludes` | bool | `true` | Also drop the shipped list: `$Recycle.Bin`, `System Volume Information`, `\Windows\WinSxS`, `\Windows\Installer`, `node_modules`, `.git`, `\AppData\Local\Temp`. A name matches any path component. An entry starting with `\` matches that run of components anywhere below the volume or walk root. |
 | `show_hidden` | bool | `false` | Show entries with the hidden or system attribute. A query can also say `hidden:yes`. |
@@ -35,6 +40,16 @@ When the palette offers a new release, click **Update to vX.Y.Z** or run
 `tachyon update --install`. Tachyon verifies the installer's SHA-256 checksum
 before running the in-place upgrade.
 
+The **Window size** presets in **Settings** save the width, height, and maximized
+state. Press `F11` or click **Maximize / Restore** in the navbar to toggle the
+current window's maximized state.
+
+Use `[disks]` to set the palette's indexing policy. For example, the palette
+queues drive `D` with `D = "yes"` and skips drive `E` with `E = "no"`. **Later**
+in **Disks** saves `"later"` until you choose another setting for the drive.
+**Later** in the prompt defers the drive for the current session. **Always** in
+the prompt turns on `auto_index_new_disks` and keeps existing drive choices.
+
 ## Search syntax
 
 | Input | Meaning |
@@ -55,11 +70,19 @@ before running the in-place upgrade.
 A value that does not parse (`size:big`) is treated as an ordinary word. A query with no name word
 (`ext:pdf dm:today`) lists the newest files first.
 
-Tachyon uses the trigram index for substring matches of three or more characters. When the results
-page has room, Tachyon scans for word matches across separators and camelCase boundaries, acronyms
-such as `vsc` for `Visual Studio Code`, and letters in order such as `ktnh` for `kotonoha`.
-It allows one typo edit for terms of four to six characters and two edits for longer terms. A
-multi-word query such as `downloads resume` can match `Downloads\resume.pdf`.
+### Smart Search
+
+Tachyon uses the trigram index for substring matches of three or more characters and shows
+literal matches first. When at least 5 literal matches pass the query filters, Tachyon skips
+fuzzy search. With fewer than 5, Tachyon can add up to 8 high-confidence suggestions under
+**Close matches**. Suggestions can match initials such as `vsc` for `Visual Studio Code`, letters
+in order, small typos, or combinations of folder and file names such as `downloads resume` for
+`Downloads\resume.pdf`. For typos, Tachyon allows one edit for terms of four to seven characters
+and up to two for longer terms.
+
+When a common extension follows another search word, Tachyon treats a matching file extension as
+a strong match. For example, `report pdf` favours `report.pdf` over `report_pdf.txt`. Use
+`report ext:pdf` to require the `.pdf` extension.
 
 ## Files next to `sugu.sqlite`
 

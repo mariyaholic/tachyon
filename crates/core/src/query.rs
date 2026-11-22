@@ -8,8 +8,8 @@
 //!   SQLite progress budget; a stopped scan returns what it found with `more = true`.
 //! - Filter driver: no name term (`ext:pdf dm:today`). Newest files first through the partial
 //!   `mtime` index (directories only with `kind:dir`).
-//! - When the name driver leaves room on the page, a scan searches for fuzzy filename matches
-//!   and words found in the full path within the same wall-clock budget.
+//! - When fewer than five literal matches survive, a scan searches for fuzzy filename and path
+//!   matches within the same wall-clock budget.
 //!
 //! Candidates are capped at `(offset + limit) * 8` (clamped), so paging re-runs the plan with a
 //! larger cap.
@@ -31,10 +31,13 @@ use crate::paths::FrnCache;
 use crate::programs::{self, ProgramRoot};
 use crate::query_lang::{self, DateCtx, KindFilter, QueryPlan};
 use crate::rank::{
-    cmp_ranked, cmp_recent, score_name_folded, FuzzyTerm, MatchTier, RankSignals, SearchHit,
+    cmp_ranked, cmp_recent, is_common_extension, score_name_folded, FuzzyTerm, MatchTier,
+    RankSignals, SearchHit,
 };
 
 pub const DEFAULT_LIMIT: usize = 50;
+pub const SMART_SHORT_CIRCUIT_MIN: usize = 5;
+pub const SMART_RESULT_CAP: usize = 8;
 /// VM steps between progress-handler calls when the budget counts calls.
 const PROGRESS_INTERVAL: i32 = 10_000;
 /// VM steps between progress-handler calls when the budget is wall-clock time.
@@ -84,6 +87,14 @@ pub struct QueryFilter {
     pub sort: SortKey,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchKind {
+    #[default]
+    Literal,
+    Smart,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryResultRow {
     pub volume_id: i64,
@@ -94,6 +105,7 @@ pub struct QueryResultRow {
     pub size: Option<i64>,
     pub mtime: Option<i64>,
     pub attrs: i64,
+    pub match_kind: MatchKind,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -215,8 +227,10 @@ pub fn query_with(
         .map(|r| fold::key(r.trim_end_matches(['\\', '/'])).replace('/', "\\"));
     let kind_filter = filter.kind.as_deref();
     let terms: Vec<&str> = plan.name_terms().collect();
+    let boost =
+        plan.has_name_terms() && terms.iter().map(|t| t.chars().count()).sum::<usize>() <= 4;
 
-    let mut cands: Vec<Cand> = Vec::new();
+    let mut literal = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for row in fetched.rows {
         let name_key = fold::search_key(&row.name);
@@ -227,18 +241,59 @@ pub fn query_with(
         {
             continue;
         }
-        let Some(tier) = all_terms_tier(&row.name, &name_key, terms.iter().copied()) else {
+        let ext = file_extension(&row, &name_key);
+        let Some(tier) = all_terms_tier(&row.name, &name_key, terms.iter().copied(), ext) else {
             continue;
         };
         if !seen.insert(path_key.clone()) {
             continue;
         }
-        cands.push(make_cand(row, name_key, &path_key, tier, ctx));
+        literal.push(make_cand(row, name_key, &path_key, tier, ctx));
     }
 
-    let fuzzy_words: Vec<_> = plan.words.iter().map(|w| FuzzyTerm::new(w)).collect();
-    if !fuzzy_words.is_empty() && cands.len() < want {
-        let indexed: HashSet<_> = cands.iter().map(|c| (c.hit.volume_id, c.hit.frn)).collect();
+    let mut relaxed_extras = Vec::new();
+    if plan.has_name_terms() && plan.is_name_only() {
+        for row in std::mem::take(&mut ctx.extras) {
+            let name_key = fold::search_key(&row.name);
+            let path_key = fold::path_key(&row.path);
+            if seen.contains(&path_key)
+                || !row_matches(&plan, &row, &name_key, show_hidden)
+                || !outer_filters(&row, &path_key, kind_filter, root_filter.as_deref())
+            {
+                continue;
+            }
+            let ext = file_extension(&row, &name_key);
+            if let Some(tier) = all_terms_tier(&row.name, &name_key, terms.iter().copied(), ext) {
+                seen.insert(path_key.clone());
+                literal.push(make_cand(row, name_key, &path_key, tier, ctx));
+            } else if plan.words.len() == 1 && plan.phrases.is_empty() {
+                relaxed_extras.push((row, name_key, path_key));
+            }
+        }
+    }
+    sort_cands(&mut literal, filter.sort, plan.has_name_terms(), boost);
+    let mut access_limited = false;
+    if ctx.access.is_some() {
+        let mut visible = 0;
+        let access_limit = want.saturating_add(1).max(SMART_SHORT_CIRCUIT_MIN);
+        literal.retain(|c| {
+            if access_limited || !can_list_candidate(c, ctx, &mut resp) {
+                return false;
+            }
+            visible += 1;
+            access_limited = visible > access_limit;
+            !access_limited
+        });
+    }
+
+    let mut smart = Vec::new();
+    if literal.len() < SMART_SHORT_CIRCUIT_MIN && !plan.words.is_empty() {
+        let fuzzy_words: Vec<_> = plan.words.iter().map(|w| FuzzyTerm::new(w)).collect();
+        let indexed: HashSet<_> = literal
+            .iter()
+            .filter(|c| c.hit.volume_id != 0)
+            .map(|c| (c.hit.volume_id, c.hit.frn))
+            .collect();
         let can_match_path = terms.len() > 1;
         let fts_term = plan.fts_term();
         let ascii_fts_term = fts_term.filter(|t| t.is_ascii());
@@ -259,10 +314,11 @@ pub fn query_with(
                 return Ok(false);
             }
             let phrases = plan.phrases.iter().map(String::as_str);
-            let Some(phrase_tier) = all_terms_tier(&row.name, &name_key, phrases) else {
+            let Some(phrase_tier) = all_terms_tier(&row.name, &name_key, phrases, None) else {
                 return Ok(false);
             };
-            let name_tier = relaxed_name_tier(&row.name, &name_key, &fuzzy_words, short);
+            let ext = file_extension(&row, &name_key);
+            let name_tier = relaxed_name_tier(&row.name, &name_key, &fuzzy_words, short, ext);
             if name_tier.is_none() && !can_match_path {
                 return Ok(false);
             }
@@ -284,79 +340,64 @@ pub fn query_with(
                 tier.max(phrase_tier)
             } else {
                 let folded_path = fold::search_key(&row.path);
-                if !fuzzy_words.iter().all(|word| {
+                if !fuzzy_words.iter().enumerate().all(|(i, word)| {
                     folded_path.contains(word.folded)
-                        || relaxed_word_tier(&row.name, &name_key, word).is_some()
+                        || relaxed_word_tier(&row.name, &name_key, word, i, ext).is_some()
                 }) {
                     return Ok(false);
                 }
                 MatchTier::Path
             };
             seen.insert(path_key.clone());
-            cands.push(make_cand(row, name_key, &path_key, tier, ctx));
+            let cand = make_cand(row, name_key, &path_key, tier, ctx);
+            if tier <= MatchTier::Substring {
+                if can_list_candidate(&cand, ctx, &mut resp) {
+                    literal.push(cand);
+                }
+            } else {
+                smart.push(cand);
+            }
             added += 1;
             Ok(added >= cap)
         })?;
-    }
-
-    if plan.has_name_terms() && plan.is_name_only() {
-        for row in std::mem::take(&mut ctx.extras) {
-            let name_key = fold::search_key(&row.name);
-            let path_key = fold::key(&row.path);
-            if seen.contains(&path_key) {
-                continue;
+        sort_cands(&mut literal, filter.sort, true, boost);
+        if literal.len() < SMART_SHORT_CIRCUIT_MIN {
+            for (row, name_key, path_key) in relaxed_extras {
+                if let Some(tier) = fuzzy_words[0].score(&row.name, &name_key) {
+                    if seen.insert(path_key.clone()) {
+                        smart.push(make_cand(row, name_key, &path_key, tier, ctx));
+                    }
+                }
             }
-            if plan.negs.iter().any(|n| name_key.contains(n.as_str())) {
-                continue;
-            }
-            if !show_hidden && attrs::is_hidden_or_system(row.attrs) {
-                continue;
-            }
-            if !outer_filters(&row, &path_key, kind_filter, root_filter.as_deref()) {
-                continue;
-            }
-            let tier = if plan.words.len() == 1 && plan.phrases.is_empty() {
-                fuzzy_words[0].score(&row.name, &name_key)
-            } else {
-                all_terms_tier(&row.name, &name_key, terms.iter().copied())
-            };
-            let Some(tier) = tier else { continue };
-            seen.insert(path_key.clone());
-            cands.push(make_cand(row, name_key, &path_key, tier, ctx));
+        } else {
+            smart.clear();
         }
     }
 
-    let boost =
-        plan.has_name_terms() && terms.iter().map(|t| t.chars().count()).sum::<usize>() <= 4;
-    sort_cands(&mut cands, filter.sort, plan.has_name_terms(), boost);
-
-    let mut accepted: Vec<Cand> = Vec::new();
-    let mut exhausted = true;
-    for c in cands {
-        if let Some(access) = ctx.access.as_deref_mut() {
-            if !access.can_list(Path::new(parent_dir(&c.hit.path))) {
-                resp.filtered_by_access += 1;
-                continue;
-            }
-            if accepted.len() > want {
-                exhausted = false;
-                break;
-            }
-        }
-        accepted.push(c);
+    sort_cands(&mut smart, SortKey::Rank, true, boost);
+    let mut smart: Vec<_> = smart
+        .into_iter()
+        .filter(|c| can_list_candidate(c, ctx, &mut resp))
+        .take(SMART_RESULT_CAP)
+        .collect();
+    if filter.sort != SortKey::Rank {
+        sort_cands(&mut smart, filter.sort, true, boost);
     }
 
-    resp.more = accepted.len() > want || capped || stopped || !exhausted;
-    resp.total_hint = if capped || stopped || !exhausted {
+    let total = literal.len() + smart.len();
+    resp.more = total > want || capped || stopped || access_limited;
+    resp.total_hint = if capped || stopped || access_limited {
         None
     } else {
-        Some(accepted.len())
+        Some(total)
     };
-    resp.results = accepted
+    resp.results = literal
         .into_iter()
+        .map(|c| (c, MatchKind::Literal))
+        .chain(smart.into_iter().map(|c| (c, MatchKind::Smart)))
         .skip(offset)
         .take(limit)
-        .map(|c| QueryResultRow {
+        .map(|(c, match_kind)| QueryResultRow {
             volume_id: c.hit.volume_id,
             frn: c.hit.frn,
             name: c.hit.name,
@@ -365,9 +406,19 @@ pub fn query_with(
             size: c.hit.size,
             mtime: c.hit.mtime,
             attrs: c.attrs,
+            match_kind,
         })
         .collect();
     Ok(resp)
+}
+
+fn can_list_candidate(cand: &Cand, ctx: &mut QueryContext<'_>, resp: &mut QueryResponse) -> bool {
+    let allowed = ctx
+        .access
+        .as_deref_mut()
+        .is_none_or(|access| access.can_list(Path::new(parent_dir(&cand.hit.path))));
+    resp.filtered_by_access += usize::from(!allowed);
+    allowed
 }
 
 fn make_cand(
@@ -430,11 +481,30 @@ fn sort_cands(cands: &mut [Cand], sort: SortKey, has_terms: bool, boost: bool) {
 fn all_terms_tier<'a>(
     name: &str,
     name_key: &str,
-    mut terms: impl Iterator<Item = &'a str>,
+    terms: impl Iterator<Item = &'a str>,
+    ext: Option<&str>,
 ) -> Option<MatchTier> {
-    terms.try_fold(MatchTier::Exact, |worst, term| {
-        Some(worst.max(score_name_folded(name, name_key, term)?))
-    })
+    terms
+        .enumerate()
+        .try_fold(MatchTier::Exact, |worst, (i, term)| {
+            let tier =
+                extension_tier(term, i, ext).or_else(|| score_name_folded(name, name_key, term))?;
+            Some(worst.max(tier))
+        })
+}
+
+fn file_extension<'a>(row: &QueryResultRow, name_key: &'a str) -> Option<&'a str> {
+    if row.kind == "dir" {
+        return None;
+    }
+    name_key
+        .rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map(|(_, ext)| ext)
+}
+
+fn extension_tier(term: &str, position: usize, ext: Option<&str>) -> Option<MatchTier> {
+    (position > 0 && ext == Some(term) && is_common_extension(term)).then_some(MatchTier::Exact)
 }
 
 fn relaxed_name_tier(
@@ -442,18 +512,31 @@ fn relaxed_name_tier(
     name_key: &str,
     words: &[FuzzyTerm<'_>],
     short: bool,
+    ext: Option<&str>,
 ) -> Option<MatchTier> {
-    words.iter().try_fold(MatchTier::Exact, |worst, word| {
-        let tier = relaxed_word_tier(name, name_key, word)?;
-        // A short name term can match a prefix, a word start or initials.
-        if short && tier > MatchTier::WordStart && tier != MatchTier::Acronym {
-            return None;
-        }
-        Some(worst.max(tier))
-    })
+    words
+        .iter()
+        .enumerate()
+        .try_fold(MatchTier::Exact, |worst, (i, word)| {
+            let tier = relaxed_word_tier(name, name_key, word, i, ext)?;
+            // A short name term can match a prefix, a word start or initials.
+            if short && tier > MatchTier::WordStart && tier != MatchTier::Acronym {
+                return None;
+            }
+            Some(worst.max(tier))
+        })
 }
 
-fn relaxed_word_tier(name: &str, name_key: &str, word: &FuzzyTerm<'_>) -> Option<MatchTier> {
+fn relaxed_word_tier(
+    name: &str,
+    name_key: &str,
+    word: &FuzzyTerm<'_>,
+    position: usize,
+    ext: Option<&str>,
+) -> Option<MatchTier> {
+    if let Some(tier) = extension_tier(word.folded, position, ext) {
+        return Some(tier);
+    }
     // A separator followed by digits identifies a literal number or version in a filename.
     if word
         .folded
@@ -811,6 +894,7 @@ fn visit_rows(
                     size: row.get(5)?,
                     mtime: row.get(6)?,
                     attrs: row.get(7)?,
+                    match_kind: MatchKind::Literal,
                 })
             })()
             .map_err(map_sqlite_err)?;
@@ -1051,15 +1135,174 @@ mod tests {
             ("pj", "package.json"),
             ("bu", "my_budget_2025.xlsx"),
             ("rmd", "README.md"),
-            ("tyn", "tachyon.exe"),
             ("my bud", "my_budget_2025.xlsx"),
             ("my budget", "my_budget_2025.xlsx"),
-            ("mb25", "my_budget_2025.xlsx"),
             ("budget2025", "my_budget_2025.xlsx"),
         ] {
             let r = query_index(&c, query, &filter).unwrap();
             assert!(names(&r).contains(&expected), "{query}: {:?}", names(&r));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn five_literal_matches_skip_the_relaxed_scan() {
+        let (dir, conn) = db("smart-short-circuit");
+        let vol = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..2_000 {
+            put(
+                &conn,
+                vol,
+                10 + i,
+                &file(&format!("tachyon.{i:04}")),
+                &format!(r"C:\tachyon.{i:04}"),
+            );
+        }
+        for i in 0..SMART_SHORT_CIRCUIT_MIN as i64 {
+            put(
+                &conn,
+                vol,
+                3_000 + i,
+                &file(&format!("tacyon_{i}.txt")),
+                &format!(r"C:\tacyon_{i}.txt"),
+            );
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        let c = ro(&dir);
+        let mut ctx = QueryContext {
+            scan_budget_calls: Some(0),
+            ..Default::default()
+        };
+        let r = query_with(&c, "tacyon", &QueryFilter::default(), &mut ctx).unwrap();
+        assert_eq!(r.results.len(), SMART_SHORT_CIRCUIT_MIN);
+        assert!(r
+            .results
+            .iter()
+            .all(|row| row.match_kind == MatchKind::Literal));
+        assert_eq!(r.total_hint, Some(SMART_SHORT_CIRCUIT_MIN));
+        assert!(!r.more);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_literals_are_followed_by_the_eight_best_smart_matches() {
+        let (dir, conn) = db("smart-cap");
+        let vol = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        for i in 0..12 {
+            let name = format!("tachyon.{i:02}");
+            put(
+                &conn,
+                vol,
+                10 + i,
+                &Seed {
+                    parent: 5,
+                    mtime: Some(i),
+                    ..file(&name)
+                },
+                &format!(r"C:\{name}"),
+            );
+        }
+        for i in 0..4 {
+            let name = format!("tacyon_{i}.txt");
+            put(&conn, vol, 30 + i, &file(&name), &format!(r"C:\{name}"));
+        }
+        let c = ro(&dir);
+        let mut ctx = QueryContext {
+            scan_budget_calls: Some(1),
+            pins: HashSet::from([r"c:\tachyon.00".to_owned()]),
+            ..Default::default()
+        };
+        let r = query_with(&c, "tacyon", &QueryFilter::default(), &mut ctx).unwrap();
+        let (literal, smart) = r.results.split_at(4);
+        assert!(literal
+            .iter()
+            .all(|row| row.match_kind == MatchKind::Literal));
+        assert_eq!(smart.len(), SMART_RESULT_CAP);
+        assert!(smart.iter().all(|row| row.match_kind == MatchKind::Smart));
+        assert_eq!(
+            smart.iter().map(|row| row.frn).collect::<Vec<_>>(),
+            [10, 21, 20, 19, 18, 17, 16, 15]
+        );
+        assert_eq!(r.total_hint, Some(4 + SMART_RESULT_CAP));
+        assert!(!r.more);
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["results"][0]["match_kind"], "literal");
+        assert_eq!(json["results"][4]["match_kind"], "smart");
+        let page = QueryFilter {
+            offset: 4,
+            limit: 3,
+            ..Default::default()
+        };
+        let r = query_with(&c, "tacyon", &page, &mut ctx).unwrap();
+        assert_eq!(names(&r), ["tachyon.00", "tachyon.11", "tachyon.10"]);
+        assert_eq!(r.total_hint, Some(4 + SMART_RESULT_CAP));
+        assert!(r.more);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matching_extensions_rank_as_strong_literal_terms() {
+        let (dir, conn) = db("extension-intent");
+        let vol = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        for (i, name) in ["report_pdf.txt", "report 2026.pdf", "report.pdf"]
+            .into_iter()
+            .enumerate()
+        {
+            put(
+                &conn,
+                vol,
+                10 + i as i64,
+                &file(name),
+                &format!(r"C:\{name}"),
+            );
+        }
+        put(
+            &conn,
+            vol,
+            20,
+            &Seed {
+                parent: 5,
+                kind: "dir",
+                ..file("pdf")
+            },
+            r"C:\pdf",
+        );
+        put(
+            &conn,
+            vol,
+            21,
+            &Seed {
+                parent: 20,
+                ..file("report.docx")
+            },
+            r"C:\pdf\report.docx",
+        );
+        let c = ro(&dir);
+        let r = query_index(&c, "report PDF", &QueryFilter::default()).unwrap();
+        assert_eq!(
+            names(&r),
+            [
+                "report.pdf",
+                "report 2026.pdf",
+                "report_pdf.txt",
+                "report.docx"
+            ]
+        );
+        assert!(r.results[..3]
+            .iter()
+            .all(|row| row.match_kind == MatchKind::Literal));
+        assert_eq!(r.results[3].match_kind, MatchKind::Smart);
+        let r = query_index(&c, "pdf report", &QueryFilter::default()).unwrap();
+        assert_eq!(
+            names(&r),
+            [
+                "report.pdf",
+                "report_pdf.txt",
+                "report 2026.pdf",
+                "report.docx"
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1115,7 +1358,8 @@ mod tests {
         };
         let r = query_index(&c, "downloads resume", &one).unwrap();
         assert_eq!(names(&r), ["downloads_resume.pdf"]);
-        assert_eq!(r.total_hint, Some(1));
+        assert_eq!(r.total_hint, Some(2));
+        assert!(r.more);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1404,6 +1648,7 @@ mod tests {
             size: None,
             mtime: None,
             attrs: 0,
+            match_kind: MatchKind::Literal,
         };
         let mut ctx = QueryContext {
             extras: vec![

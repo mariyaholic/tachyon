@@ -21,11 +21,10 @@ use tachyon_core::update::UpdateInstallPhase;
 
 use crate::focus::{acquire_focus, WinFocus};
 use crate::hotkey::HotkeyBinding;
-use crate::indexer::IndexJobState;
 use crate::integration::LaunchHandoff;
-use crate::palette::{PaletteController, RealRunner};
+use crate::palette::{ActiveTab, PaletteController, RealRunner, NOTICE_DURATION};
 
-pub const WINDOW_TITLE: &str = "Tachyon palette";
+pub const WINDOW_TITLE: &str = "Tachyon";
 
 /// Actions sent to the palette window.
 #[derive(Debug)]
@@ -40,6 +39,12 @@ pub enum UiMsg {
     OpenSettings,
     ReindexNow,
     CheckUpdates,
+    ToggleMaximized,
+    SetWindowSize {
+        width: u32,
+        height: u32,
+        maximized: bool,
+    },
     Quit,
     Rebind(HotkeyBinding),
     /// The hotkey could not be registered.
@@ -62,6 +67,8 @@ pub struct PaletteApp {
     has_focused: bool,
     pending_focus: bool,
     pending_place: bool,
+    maximized: bool,
+    logo_texture: Option<egui::TextureHandle>,
     requery: bool,
     hotkey_label: String,
     rebind: Arc<Mutex<Option<HotkeyRebind>>>,
@@ -96,12 +103,15 @@ pub fn run(
     let intercept_win_search = Arc::new(AtomicBool::new(initial_intercept));
     let viewport = egui::ViewportBuilder::default()
         .with_title(WINDOW_TITLE)
+        .with_icon(crate::icon::viewport_icon())
         .with_inner_size([
-            crate::placement::LOGICAL_WIDTH,
-            crate::placement::LOGICAL_HEIGHT,
+            config.config.window_width as f32,
+            config.config.window_height as f32,
         ])
+        .with_min_inner_size([560.0, 400.0])
+        .with_resizable(true)
+        .with_maximized(config.config.window_maximized)
         .with_decorations(false)
-        .with_always_on_top()
         .with_taskbar(true)
         .with_visible(!background);
     let options = eframe::NativeOptions {
@@ -115,6 +125,7 @@ pub fn run(
         WINDOW_TITLE,
         options,
         Box::new(move |cc| {
+            ui::register_window_thread();
             ui::install_style(
                 &cc.egui_ctx,
                 config.config.theme_family,
@@ -150,6 +161,8 @@ pub fn run(
                 Some(now)
             };
             Ok(Box::new(PaletteApp {
+                maximized: ctl.config.config.window_maximized,
+                logo_texture: None,
                 ctl,
                 rx,
                 visible: !background,
@@ -199,6 +212,9 @@ impl eframe::App for PaletteApp {
             self.quit(ctx);
             return;
         }
+        self.maximized = ctx
+            .input(|i| i.viewport().maximized)
+            .unwrap_or(self.maximized);
         while let Ok(msg) = self.rx.try_recv() {
             if self.handle_message(ctx, msg) {
                 return;
@@ -207,7 +223,7 @@ impl eframe::App for PaletteApp {
         if !self.os_transitions_off {
             // The window exists hidden from start-up, so this lands before the first show.
             if let Some(hwnd) = ui::find_window() {
-                crate::tray::apply_window_icon(hwnd);
+                ui::apply_large_window_icon(hwnd);
                 ui::disable_os_transitions(hwnd);
                 self.os_transitions_off = true;
                 if !self.visible {
@@ -216,12 +232,18 @@ impl eframe::App for PaletteApp {
                 }
             }
         }
+        let index_before = self.ctl.index_job_state();
+        self.requery |= self.ctl.poll_indexer();
         if !self.visible {
+            if self.ctl.index_poll_pending() {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
             return;
         }
         if self.pending_place {
             self.pending_place = false;
-            ui::place_window();
+            let config = &self.ctl.config.config;
+            ui::place_window(self.maximized, config.window_width, config.window_height);
         }
         if self.pending_focus {
             self.pending_focus = false;
@@ -237,9 +259,9 @@ impl eframe::App for PaletteApp {
         if self.ctl.refresh_pending() {
             ctx.request_repaint_after(crate::palette::REFRESH_CHECK);
         }
-        let index_before = self.ctl.indexer.state();
-        self.requery |= self.ctl.poll_indexer();
         self.ctl.poll_manual_update();
+        self.ctl.state.expire_notice_if_due();
+        let notice_before = self.ctl.state.notice_set_at;
         if matches!(
             self.ctl.update_install_phase(),
             UpdateInstallPhase::Downloading
@@ -250,12 +272,37 @@ impl eframe::App for PaletteApp {
         }
         let cfg = &self.ctl.config.config;
         let (family, setting, policy) = (cfg.theme_family, cfg.theme, cfg.update_check);
+        if ctx.input_mut(|i| {
+            let pressed = i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::F11,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            });
+            pressed && i.consume_key(egui::Modifiers::NONE, egui::Key::F11)
+        }) {
+            self.toggle_maximized(ctx);
+        }
+        let logo = self.logo_texture.get_or_insert_with(|| {
+            ctx.load_texture(
+                "tachyon-logo",
+                crate::icon::color_image(),
+                egui::TextureOptions::LINEAR,
+            )
+        });
         let action = ui::draw(
             ctx,
             &mut self.ctl,
             &mut self.motion,
             &mut self.requery,
             &mut self.hide_requested,
+            self.maximized,
+            logo,
         );
         if action.is_some_and(|msg| self.handle_message(ctx, msg)) {
             return;
@@ -270,21 +317,18 @@ impl eframe::App for PaletteApp {
         if self.sync_win_search_hook() {
             hotkey_thread::wake(self.hotkey_thread.id);
         }
-        let index_now = self.ctl.indexer.state();
+        let notice = &self.ctl.state;
+        if notice.notice_set_at != notice_before {
+            ctx.request_repaint();
+        }
+        if let Some(set_at) = notice.notice_set_at.filter(|_| !notice.notice_is_error) {
+            ctx.request_repaint_after(NOTICE_DURATION.saturating_sub(set_at.elapsed()));
+        }
+        let index_now = self.ctl.index_job_state();
         if index_now != index_before {
             ctx.request_repaint();
         }
-        if self.ctl.indexer.is_running()
-            || matches!(
-                index_now,
-                IndexJobState::Indexing { .. }
-                    | IndexJobState::Failed {
-                        next_retry_at: Some(_),
-                        ..
-                    }
-            )
-            || self.ctl.manual_update_pending()
-        {
+        if self.ctl.index_poll_pending() || self.ctl.manual_update_pending() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
@@ -337,12 +381,29 @@ impl PaletteApp {
                     self.show(ctx, scope, None);
                 }
             }
-            UiMsg::OpenSettings => ui::set_settings_open(&mut self.ctl, true),
+            UiMsg::OpenSettings => ui::set_active_tab(ctx, &mut self.ctl, ActiveTab::Settings),
             UiMsg::CheckUpdates => {
-                ui::set_settings_open(&mut self.ctl, true);
+                ui::set_active_tab(ctx, &mut self.ctl, ActiveTab::Settings);
                 self.ctl.trigger_manual_update_check();
             }
             UiMsg::ReindexNow => self.ctl.start_indexing(),
+            UiMsg::ToggleMaximized => self.toggle_maximized(ctx),
+            UiMsg::SetWindowSize {
+                width,
+                height,
+                maximized,
+            } => match self.ctl.set_window_size(width, height, maximized) {
+                Ok(()) => {
+                    self.set_maximized(ctx, maximized);
+                    if !maximized {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                            width as f32,
+                            height as f32,
+                        )));
+                    }
+                }
+                Err(error) => self.ctl.state.set_notice(error.to_string(), true),
+            },
             UiMsg::Quit => {
                 self.quit(ctx);
                 return true;
@@ -365,10 +426,19 @@ impl PaletteApp {
                         notice.push_str(&format!(" Could not restore the saved hotkey. {error}"));
                     }
                 }
-                self.ctl.state.notice = Some(notice);
+                self.ctl.state.set_notice(notice, true);
             }
         }
         false
+    }
+
+    fn toggle_maximized(&mut self, ctx: &egui::Context) {
+        self.set_maximized(ctx, !self.maximized);
+    }
+
+    fn set_maximized(&mut self, ctx: &egui::Context, maximized: bool) {
+        self.maximized = maximized;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(maximized));
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
@@ -404,7 +474,7 @@ impl PaletteApp {
         let cfg = &self.ctl.config.config;
         ui::apply_theme(ctx, cfg.theme_family, cfg.theme);
         maybe_spawn_update_check(&self.ctl);
-        ui::set_settings_open(&mut self.ctl, false);
+        ui::set_active_tab(ctx, &mut self.ctl, ActiveTab::Search);
         self.ctl.set_scope(scope);
         if let Some(q) = query {
             self.ctl.state.input = q;

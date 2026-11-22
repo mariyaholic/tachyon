@@ -19,10 +19,10 @@ The installer defaults to `%LOCALAPPDATA%\Programs\Tachyon` for a per-user
 install, or `C:\Program Files\Tachyon` when installing for all users with the
 optional NTFS change-journal service.
 
-To upgrade from v1.0.0 or v1.0.1 to v1.1.0, run the new setup EXE. Setup
-closes Tachyon, stops the indexer service if installed, and replaces the binaries
-in place. It keeps your configuration and index, then relaunches Tachyon if
-you leave **Launch Tachyon** selected.
+To upgrade to v1.2.0, run the new setup EXE. Setup closes Tachyon, stops the
+indexer service if installed, and replaces the binaries in place. It keeps your
+configuration and index, then relaunches Tachyon if you leave **Launch Tachyon**
+selected.
 
 ## Usage
 
@@ -31,27 +31,40 @@ palette. Pass `--background` to start hidden (used by `tachyon autostart enable`
 `--in <DIR>` to scope to a folder, or `--uri <URI>` for `search-ms:` and
 `tachyon:` links.
 
-In v1.1.0, the open palette has a taskbar icon. With `hide_on_blur = false`
+The open palette has a taskbar icon. With `hide_on_blur = false`
 (the default), you can click another window and return to Tachyon from the
 taskbar or with `Alt+Tab`.
 
 Left-click the native Windows system tray icon to toggle the palette. Right-click
 it for **Open Tachyon**, **Settings**, **Re-index now**, **Check for updates**,
-and **Quit Tachyon**. Click **Settings** in the palette header or press `Ctrl+,`
-to open the Settings panel. Click **Hide** or press `Esc` to hide the palette.
-Click **×** or press `Ctrl+Q` to quit Tachyon.
+and **Quit Tachyon**.
 
-If no index exists yet, Tachyon starts indexing automatically and makes up to
-three attempts. It waits 5 s after the first failure and 15 s after the second.
-It stops after the third failure, before the 45 s delay in the backoff schedule.
-Use **Index now**, **Retry indexing**, or **Re-index now** to start on demand.
+### Window controls
+
+The 44 px navbar at the top shows the Tachyon logo, the window title **Tachyon**,
+and the **Search**, **Disks**, and **Settings** tabs. Drag the empty part of the
+title bar to move the window. The window controls are at least 32 px high.
+Click **Maximize / Restore** or press `F11` to maximize or restore the window.
+Click **Hide** or press `Esc` to hide the palette. Click **Quit** (`×`) or press
+`Ctrl+Q` to exit.
+
+Click the **Settings** tab or press `Ctrl+,` to choose a window size. The presets
+are **Compact (680×480)**, **Standard (860×580)**, **Wide (1080×700)**, and
+**Maximized**. You can also resize the restored window by dragging an edge or
+corner.
+
+Every notice banner has a **×** button to dismiss it. Tachyon clears non-error
+notices, such as an up-to-date message, after 6 seconds.
 
 ### Search
 
-Tachyon matches words across separators and camelCase boundaries. It also
-matches acronyms and subsequences (letters in order), tolerates one or two edits
-depending on term length, and lets you combine folder and file names in a
-multi-word query. Search ignores case and accents.
+Smart Search puts literal matches first. With 5 or more literal matches,
+Tachyon skips fuzzy search. With fewer than 5, it can append up to 8
+high-confidence suggestions under **Close matches**, including acronyms such as
+`vsc` for `Visual Studio Code`, small typos, and queries that combine folder and
+file names, such as `downloads resume`. In a query like `report pdf`, Tachyon
+gives extra weight to files with the `.pdf` extension. Search ignores case and
+accents.
 
 - `word`, `"exact phrase"`, `-word`, `-"phrase"`
 - `ext:pdf;docx`, `kind:file`, `kind:dir`, `hidden:yes`
@@ -59,13 +72,29 @@ multi-word query. Search ignores case and accents.
 - `size:>100mb`, `size:<1kb`, `size:10mb..1gb` (base 1024)
 - `dm:today`, `dm:week`, `dm:month`, `dm:2026-10`, `dm:>2026-10-01`
 
-Run `tachyon why <path>` to check why a file is or is not findable. Results rank
-by per-query pins, match tier, program boost, launch frequency, shorter path,
-and modified time.
+Run `tachyon why <path>` to check a file's indexing and visibility. Within each
+group, Tachyon ranks results by per-query pins, match tier, program boost,
+launch frequency, shorter path, and modified time.
+
+### Disk indexing
+
+When the palette manages indexing on Windows, Tachyon indexes the system drive
+first. In **Search**, it asks about additional fixed drives one at a time in
+drive-letter order. Choose **Yes** to index the drive, **No** to skip it,
+**Later** to defer it for this session, or **Always** to index undecided drives
+automatically.
+
+Use **Disks** to change a drive's **Yes**, **No**, or **Later** choice, re-index
+a drive, or toggle **Always index new disks**. Tachyon saves drive choices under
+`[disks]` and the **Always** setting as `auto_index_new_disks` in `tachyon.toml`.
+
+Tachyon retries a failed indexing run after 5 seconds and then after 15 seconds.
+After the third failure, use **Retry indexing** or **Re-index now** to try again.
+Use **Index now** to start indexing on demand.
 
 ### Settings and integrations
 
-In the built-in Settings panel, choose a theme family and light, dark, or system
+In the **Settings** tab, choose a theme family and light, dark, or system
 mode. Set the hotkey and update policy, choose whether to hide on blur or start
 at sign-in, manage Windows integrations, and start a re-index.
 
