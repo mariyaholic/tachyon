@@ -253,7 +253,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             time: 0,
                             dwExtraInfo: 0,
                         };
-                        SendInput(1, &mut input, std::mem::size_of::<INPUT>() as i32);
+                        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
                     }
 
                     return 1;
