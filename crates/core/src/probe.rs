@@ -68,7 +68,7 @@ pub fn build_probe_doc(
     ProbeDocument {
         v: 1,
         app: "tachyon",
-        version: "0.1.0",
+        version: env!("CARGO_PKG_VERSION"),
         class: ["resident", "ui"],
         features: [
             "usn",
