@@ -54,9 +54,9 @@ Filename: "{app}\tachyon.exe"; Parameters: "update --set-policy weekly"; Tasks: 
 Filename: "{app}\tachyon.exe"; Description: "Launch Tachyon"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-Filename: "{app}\tachyon.exe"; Parameters: "autostart disable"; Flags: runhidden waituntilterminated runasoriginaluser; RunOnceId: "DisableAutostart"
-Filename: "{app}\tachyon.exe"; Parameters: "integration context-menu disable"; Flags: runhidden waituntilterminated runasoriginaluser; RunOnceId: "DisableContextMenu"
-Filename: "{app}\tachyon.exe"; Parameters: "integration default-app disable"; Flags: runhidden waituntilterminated runasoriginaluser; RunOnceId: "DisableDefaultApp"
+Filename: "{app}\tachyon.exe"; Parameters: "autostart disable"; Flags: runhidden waituntilterminated; RunOnceId: "DisableAutostart"
+Filename: "{app}\tachyon.exe"; Parameters: "integration context-menu disable"; Flags: runhidden waituntilterminated; RunOnceId: "DisableContextMenu"
+Filename: "{app}\tachyon.exe"; Parameters: "integration default-app disable"; Flags: runhidden waituntilterminated; RunOnceId: "DisableDefaultApp"
 Filename: "{app}\tachyon.exe"; Parameters: "service stop"; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated; RunOnceId: "StopService"
 Filename: "{app}\tachyon.exe"; Parameters: "service remove"; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
 
