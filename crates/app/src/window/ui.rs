@@ -476,16 +476,16 @@ fn draw_navbar(
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let quit = icon_button(ui, "×", "Quit Tachyon (Ctrl+Q)");
-                    let hide_button = icon_button(ui, "—", "Hide to tray (Esc)");
-                    if hide_button.clicked() {
-                        *hide = true;
-                    }
                     let (glyph, tooltip) = if maximized {
                         ("❐", "Restore (F11)")
                     } else {
                         ("□", "Maximize (F11)")
                     };
                     let maximize = icon_button(ui, glyph, tooltip);
+                    let hide_button = icon_button(ui, "—", "Hide to tray (Esc)");
+                    if hide_button.clicked() {
+                        *hide = true;
+                    }
                     let (_, spacer) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), NAVBAR_HEIGHT),
                         Sense::click_and_drag(),
