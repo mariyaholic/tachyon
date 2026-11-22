@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -17,7 +18,7 @@ use tachyon_core::programs::{load_programs, roots as program_roots, ProgramEnv, 
 use tachyon_core::query::{query_with, QueryContext, QueryFilter, QueryResponse, QueryResultRow};
 use tachyon_core::refresh::{self, index_mark, IndexMark};
 use tachyon_core::ui_db::{query_key, UiLedger, LAUNCH_CANDIDATES};
-use tachyon_core::update::{available_update, current_version, AvailableUpdate};
+use tachyon_core::update::{AvailableUpdate, UpdateInstallPhase};
 use tachyon_idx::service::ServiceState;
 
 use crate::actions::{execute_verb, Verb};
@@ -403,6 +404,7 @@ pub struct PaletteController {
     pub env: ProgramEnv,
     pub service: ServiceState,
     watch: Option<RefreshWatch>,
+    update_install_phase: Arc<Mutex<UpdateInstallPhase>>,
 }
 
 /// After a stale answer the palette asks the indexer to catch up and watches the index mark.
@@ -435,7 +437,45 @@ impl PaletteController {
             env,
             service: ServiceState::Unknown,
             watch: None,
+            update_install_phase: Arc::default(),
         }
+    }
+
+    pub fn update_install_phase(&self) -> UpdateInstallPhase {
+        let phase = self
+            .update_install_phase
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if phase == UpdateInstallPhase::Installing && crate::update_check::install_retry_due() {
+            return UpdateInstallPhase::Error("Installer is taking longer than expected".into());
+        }
+        phase
+    }
+
+    pub fn start_one_click_update(&self) -> bool {
+        self.state.available_update.as_ref().is_some_and(|avail| {
+            crate::update_check::spawn_one_click_update(
+                avail.version,
+                Arc::clone(&self.update_install_phase),
+            )
+        })
+    }
+
+    pub fn dismiss_available_update(&mut self) -> Result<()> {
+        if let (Some(ledger), Some(avail)) = (&self.ledger, &self.state.available_update) {
+            ledger.dismiss_update_version(&avail.version.to_string())?;
+        }
+        self.state.available_update = None;
+        self.reset_update_install_phase();
+        Ok(())
+    }
+
+    fn reset_update_install_phase(&self) {
+        *self
+            .update_install_phase
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = UpdateInstallPhase::Idle;
     }
 
     /// Called each time the palette is shown: reloads settings when the file changed, reopens the
@@ -454,12 +494,22 @@ impl PaletteController {
             .unwrap_or_default();
         if let Some(l) = &self.ledger {
             self.state.history = l.history(200).unwrap_or_default();
-            self.state.available_update = l
-                .read_update_state()
-                .ok()
-                .and_then(|st| available_update(current_version(), &st));
-        } else {
-            self.state.available_update = None;
+        }
+        if matches!(
+            self.update_install_phase(),
+            UpdateInstallPhase::Idle | UpdateInstallPhase::Error(_)
+        ) {
+            let available = crate::update_check::cached_available_update(self.ledger.as_ref());
+            if available.as_ref().map(|avail| avail.version)
+                != self
+                    .state
+                    .available_update
+                    .as_ref()
+                    .map(|avail| avail.version)
+            {
+                self.reset_update_install_phase();
+            }
+            self.state.available_update = available;
         }
         match &self.conn {
             Some(c) => {
@@ -1104,10 +1154,59 @@ mod tests {
         c.ledger
             .as_ref()
             .unwrap()
-            .dismiss_update_version("100.0.0")
+            .record_update_check_success(
+                200,
+                "100.0.0",
+                "https://github.com/mariyaholic/tachyon/releases/tag/v100.0.0",
+            )
             .unwrap();
+        *c.update_install_phase.lock().unwrap() = UpdateInstallPhase::Downloading;
+        c.on_show();
+        assert_eq!(c.update_install_phase(), UpdateInstallPhase::Downloading);
+        assert_eq!(
+            c.state
+                .available_update
+                .as_ref()
+                .unwrap()
+                .version
+                .to_string(),
+            "99.0.0"
+        );
+
+        *c.update_install_phase.lock().unwrap() =
+            UpdateInstallPhase::Error("Download failed".into());
+        c.on_show();
+        assert_eq!(c.update_install_phase(), UpdateInstallPhase::Idle);
+        assert_eq!(
+            c.state
+                .available_update
+                .as_ref()
+                .unwrap()
+                .version
+                .to_string(),
+            "100.0.0"
+        );
+
+        c.dismiss_available_update().unwrap();
+        assert!(c.state.available_update.is_none());
         c.on_show();
         assert!(c.state.available_update.is_none());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_click_update_stays_idle_without_an_available_release() {
+        let dir = std::env::temp_dir().join(format!("tachyon-pal-install-{}", std::process::id()));
+        let paths = Paths::from_home(dir.clone());
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let c = PaletteController::new(paths, cfg, ProgramEnv::default());
+
+        assert_eq!(c.update_install_phase(), UpdateInstallPhase::Idle);
+        assert!(!c.start_one_click_update());
+        assert_eq!(c.update_install_phase(), UpdateInstallPhase::Idle);
+
+        drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

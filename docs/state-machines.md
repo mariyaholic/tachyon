@@ -176,7 +176,7 @@ only (`service.rs:143,150`).
 |---|---|
 | `palette.rs` `PaletteState` | `input`, `scope`, `results`, `selected`, `stale`, `more`, `total_hint`, `sizes_partial`, `pinned`, `history`, `history_cursor` (private), `status`, `notice` |
 | `PaletteController` | `page`, `conn`, `programs`, `roots`, `service` |
-| `window/mod.rs` `PaletteApp` | `visible`, `shown_at`, `pending_focus`, `pending_place`, `requery`, `hotkey_label`, `hide_requested` |
+| `window/mod.rs` `PaletteApp` | `visible`, `shown_at`, `has_focused`, `pending_focus`, `pending_place`, `requery`, `hotkey_label`, `hide_requested` |
 | `tachyon-ui.sqlite` | history, pins, launch frecency (`ui_db.rs`) |
 
 ### Window states
@@ -188,8 +188,12 @@ only (`service.rs:143,150`).
 | P3 | hidden | `UiMsg::Show` (hotkey or second launch) | `show`: `on_show`, scope set, rebind check, `visible = true`, `Visible(true)` command | `window/mod.rs:127,177-195` |
 | P4 | hidden | `UiMsg::HotkeyConflict` | notice set, then `show` | `window/mod.rs:129-132` |
 | P5 | shown | Escape, a verb, or a double-click | `hide_requested`, then `hide`: `visible = false`, `Visible(false)` | `window/mod.rs:156-162,197-201` |
-| P6 | shown | focus lost and 400 ms since show | `hide` | `window/mod.rs:156-162` |
+| P6 | shown | the window loses focus after `has_focused` is set and more than 400 ms have passed since the focus request | `hide` | `window/mod.rs` `PaletteApp::update` |
 | P7 | shown | `UiMsg::Show` | `show` again: input cleared, results cleared | `window/mod.rs:177` |
+
+The palette clears `has_focused` each time it opens and sets it when the window
+first receives focus. Tachyon uses the flag to prevent focus-loss auto-hide
+while the palette waits for its first focus event at launch.
 
 ### Input, selection, paging, history, scope
 
@@ -295,24 +299,56 @@ Flags (`query.rs:174-176,250-256`):
 | Place | Fields |
 |---|---|
 | `tachyon-ui.sqlite` `ui_update_state` | `last_checked_at`, `latest_version`, `release_url`, `dismissed_version`, `backoff_until` |
-| `tachyon.toml` | `update_check` (`Off` or `Weekly`) |
+| `tachyon.toml` | `update_check` (`Off`, `Daily`, or `Weekly`) |
 
-### Transition and evaluation rules
+### Check scheduling
 
-- **`should_auto_check`**:
-  - Config `update_check == Off` -> `false`
-  - `now < backoff_until` -> `false`
-  - `last_checked_at == None` -> `true`
-  - `now - last_checked_at >= 604800` (7 days) -> `true`
-  - Otherwise -> `false`
-- **`available_update`**:
-  - Evaluates true when `latest > current`, `dismissed_version != latest`, and `release_url` prefix is validated against `https://github.com/mariyaholic/tachyon/releases/tag/`.
+| Policy | Interval after a successful check | Wait before retrying a network error |
+|---|---|---|
+| `Off` | Automatic checks are disabled. | — |
+| `Daily` | 24 hours | 1 hour |
+| `Weekly` | 7 days | 24 hours |
 
-### Concurrency and resource guarantees
+Tachyon evaluates `should_auto_check` each time the palette opens, including when
+it starts visible. For `Daily` and `Weekly`, a check is due when the interval since
+the last successful check has elapsed or when that timestamp is missing. Tachyon
+also treats a timestamp more than five minutes in the future as due. If the stored
+`backoff_until` is in the future and falls within the current policy's retry window,
+Tachyon waits until that deadline. On success it saves the check time, release
+version, and URL, and clears the retry deadline. On a network error it stores a
+retry deadline and keeps the last successful result.
 
-- `CHECK_IN_FLIGHT` `AtomicBool` with an RAII drop guard ensuring the flag resets on exit.
-- A single short-lived thread spawned only on `PaletteApp::show` when `should_auto_check` is true.
-- 3-second WinHTTP timeouts, `WINHTTP_DISABLE_REDIRECTS`, zero-byte body transferred on `HEAD`, and a 24-hour backoff stored on network error.
+The palette uses `CHECK_IN_FLIGHT` to keep at most one automatic check running in
+its process. Each check sends one HTTPS `HEAD` request to GitHub Releases with
+3-second WinHTTP timeouts and transfers zero body bytes. Tachyon reads the release
+tag from the `Location` header and leaves redirects disabled for the check.
+
+The palette offers the cached version when it is newer than the running version
+and any dismissed version. Tachyon uses the cached release URL if it starts with
+`https://github.com/mariyaholic/tachyon/releases/tag/`. Otherwise, Tachyon builds
+the release URL from the cached version.
+
+### One-click installation
+
+The palette starts in `Idle`. When you click **Update to vX.Y.Z**, the palette
+starts an installer worker and enters `Downloading`. The worker reports
+`Verifying` after both files arrive and `Installing` when it launches the verified
+installer. If the attempt fails, the palette shows `Error` and you can retry.
+
+While `Downloading`, Tachyon fetches `tachyon-<ver>-windows-x64-setup.exe` and
+`SHA256SUMS.txt`. It accepts only HTTPS download URLs and redirects on
+`github.com`, `objects.githubusercontent.com`, and
+`release-assets.githubusercontent.com`. Tachyon caps the installer at 50 MiB and
+the checksum file at 64 KiB.
+
+While `Verifying`, Tachyon compares the installer's SHA-256 digest with the entry
+for its filename in `SHA256SUMS.txt`. It enters `Error` if the entry is missing or
+the checksum differs.
+
+While `Installing`, Tachyon launches setup as a detached process. Setup upgrades
+the existing installation silently and relaunches Tachyon. The palette allows
+one attempt at a time. If the palette is still running after a three-minute grace
+window in `Installing`, it shows an error and offers **Retry**.
 
 ## 9. Optional Windows integrations
 

@@ -9,6 +9,7 @@ mod ui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use eframe::egui;
 
@@ -16,6 +17,7 @@ use tachyon_core::config::ConfigCache;
 use tachyon_core::exit::{Error, Result};
 use tachyon_core::paths::Paths;
 use tachyon_core::programs::ProgramEnv;
+use tachyon_core::update::UpdateInstallPhase;
 
 use crate::focus::{acquire_focus, WinFocus};
 use crate::integration::LaunchHandoff;
@@ -41,6 +43,7 @@ pub struct PaletteApp {
     rx: Receiver<UiMsg>,
     visible: bool,
     shown_at: Option<std::time::Instant>,
+    has_focused: bool,
     pending_focus: bool,
     pending_place: bool,
     requery: bool,
@@ -112,9 +115,10 @@ pub fn run(
             let mut ctl = PaletteController::new(paths, config, ProgramEnv::capture());
             ctl.service = tachyon_idx::service::query_service_state();
             let mut motion = crate::motion::Motion::default();
-            let now = std::time::Instant::now();
             let mut requery = false;
-            if !background {
+            let shown_at = if background {
+                None
+            } else {
                 ctl.on_show();
                 if handoff.scope.is_some() {
                     ctl.set_scope(handoff.scope);
@@ -123,14 +127,17 @@ pub fn run(
                     ctl.state.input = q;
                     requery = true;
                 }
-                motion.on_show(ui::client_area_animation(), ctl.state.selected, now);
                 maybe_spawn_update_check(&ctl);
-            }
+                let now = std::time::Instant::now();
+                motion.on_show(ui::client_area_animation(), ctl.state.selected, now);
+                Some(now)
+            };
             Ok(Box::new(PaletteApp {
                 ctl,
                 rx,
                 visible: !background,
-                shown_at: (!background).then_some(now),
+                shown_at,
+                has_focused: false,
                 motion,
                 os_transitions_off: false,
                 pending_focus: !background,
@@ -202,12 +209,21 @@ impl eframe::App for PaletteApp {
                 acquire_focus(&mut WinFocus, hwnd);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.shown_at = Some(std::time::Instant::now());
         }
         // A stale answer stays on screen; when the indexer catches up, the same query runs again
         // in place. The check is a one-row read once a second, and only while visible.
         self.ctl.poll_refresh();
         if self.ctl.refresh_pending() {
             ctx.request_repaint_after(crate::palette::REFRESH_CHECK);
+        }
+        if matches!(
+            self.ctl.update_install_phase(),
+            UpdateInstallPhase::Downloading
+                | UpdateInstallPhase::Verifying
+                | UpdateInstallPhase::Installing
+        ) {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
         ui::draw(
             ctx,
@@ -217,12 +233,15 @@ impl eframe::App for PaletteApp {
             &mut self.hide_requested,
         );
 
-        let lost_focus = ctx.input(|i| i.viewport().focused == Some(false));
+        let focused = ctx.input(|i| i.viewport().focused);
+        if focused == Some(true) {
+            self.has_focused = true;
+        }
         let settled = !self.pending_focus
             && self
                 .shown_at
                 .is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(400));
-        if self.hide_requested || (lost_focus && settled) {
+        if self.hide_requested || (focused == Some(false) && self.has_focused && settled) {
             self.hide(ctx);
         }
     }
@@ -272,6 +291,7 @@ impl PaletteApp {
             hotkey_thread::wake(self.hotkey_thread);
         }
         self.visible = true;
+        self.has_focused = false;
         self.hide_requested = false;
         self.pending_place = true;
         self.pending_focus = true;

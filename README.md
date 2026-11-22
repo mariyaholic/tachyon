@@ -5,12 +5,10 @@
 _made by [maria](https://github.com/mariyaholic)_
 
 I made Tachyon to index file names on your drives and find them as you type.
-It is a small thing and I'm fond of it. The index keeps itself current from
-the NTFS change journal, and substring search runs on SQLite FTS5 trigrams.
-It indexes names only and sends no network traffic unless you run `tachyon update`
-or turn on weekly update checks.
+It is a small thing and I'm fond of it. Tachyon reads the NTFS change journal to
+keep the index current and uses SQLite FTS5 trigrams for substring search.
 
-## Install
+## Install and upgrade
 
 Download `tachyon-<version>-windows-x64-setup.exe` from
 [GitHub Releases](https://github.com/mariyaholic/tachyon/releases) (a portable
@@ -20,6 +18,11 @@ it).
 The installer defaults to `%LOCALAPPDATA%\Programs\Tachyon` for a per-user
 install, or `C:\Program Files\Tachyon` when installing for all users with the
 optional NTFS change-journal service.
+
+To upgrade an existing installation such as v1.0.0, run the new setup EXE. Setup
+closes Tachyon, stops the indexer service if installed, and replaces the binaries
+in place. It keeps your configuration and index, then relaunches Tachyon if
+you leave **Launch Tachyon** selected.
 
 ## Usage
 
@@ -56,10 +59,25 @@ Three Windows integrations are off by default and can be toggled via
 
 ### Updates
 
-Update checks are off by default (`update_check = "off"`). Running `tachyon update`
-or setting `update_check = "weekly"` sends a single HTTPS `HEAD` request to
-GitHub Releases with redirects disabled (0-byte response body, no background
-polling loop). Run `tachyon update --dismiss` to hide a version notice.
+Tachyon checks for updates when you open the palette and a check is due. With
+`daily`, it checks every 24 hours and waits 1 hour to retry after a network error.
+With `weekly`, it checks every 7 days and waits 24 hours to retry. Set the policy
+to `off` to disable automatic checks. Setup enables daily checks by default.
+Clear **Check for updates daily** during setup to opt out.
+
+Each check sends one HTTPS `HEAD` request to GitHub Releases and transfers zero
+body bytes. Tachyon runs no idle polling loop.
+
+When Tachyon finds a newer version, the palette footer offers a one-click
+**Update to vX.Y.Z** button alongside **Notes** and a dismiss button. Run
+`tachyon update --install` to check for and install a newer version from the CLI.
+Tachyon downloads `tachyon-<ver>-windows-x64-setup.exe` and `SHA256SUMS.txt` over
+HTTPS from allowed GitHub hosts. It verifies the installer's SHA-256 checksum
+before running setup silently. Setup upgrades Tachyon in place and relaunches it
+automatically.
+
+Run `tachyon update --set-policy daily` to enable daily checks, `tachyon update`
+to check immediately, or `tachyon update --dismiss` to hide a version notice.
 
 ## Build from source
 

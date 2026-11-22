@@ -65,6 +65,7 @@ pub struct Config {
     pub theme: ThemeSetting,
     pub theme_family: ThemeFamily,
     pub autostart: bool,
+    /// The automatic update check policy accepts `off`, `daily`, or `weekly`.
     pub update_check: UpdateCheckMode,
     pub context_menu: bool,
     pub default_app: bool,
@@ -198,7 +199,7 @@ fn parse_family(raw: &str) -> Result<ThemeFamily> {
 fn parse_update_check(raw: &str) -> Result<UpdateCheckMode> {
     UpdateCheckMode::parse(raw).ok_or_else(|| {
         Error::Cli(format!(
-            "invalid config: update_check must be off or weekly, got {raw}"
+            "invalid config: update_check must be off, daily, or weekly, got {raw}"
         ))
     })
 }
@@ -390,6 +391,12 @@ mod tests {
         let mut seen = BTreeSet::new();
         cfg.report_unknown(&mut seen);
         assert!(seen.contains("colour"));
+    }
+
+    #[test]
+    fn daily_update_check_loads_from_config() {
+        let cfg = Config::parse("update_check = \"daily\"").unwrap();
+        assert_eq!(cfg.update_check, UpdateCheckMode::Daily);
     }
 
     #[test]
