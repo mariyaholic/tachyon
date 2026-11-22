@@ -4,6 +4,7 @@ pub mod actions;
 pub mod autostart;
 pub mod focus;
 pub mod hotkey;
+pub mod integration;
 pub mod motion;
 pub mod palette;
 pub mod placement;
@@ -47,6 +48,12 @@ pub struct Cli {
     /// Start the palette hidden (used by the autostart entry)
     #[arg(long)]
     pub background: bool,
+    /// Open the palette scoped to a folder (used by the Explorer context menu)
+    #[arg(long = "in", value_name = "DIR")]
+    pub scope_dir: Option<String>,
+    /// Open the palette from a search-ms: or tachyon: URI
+    #[arg(long, value_name = "URI")]
+    pub uri: Option<String>,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -167,6 +174,13 @@ pub enum Command {
         #[arg(long, value_name = "POLICY")]
         set_policy: Option<String>,
     },
+    /// Manage Windows shell and keyboard integrations
+    Integration {
+        /// Integration target: context-menu, default-app, or win-search
+        target: String,
+        /// Action: enable, disable, or status
+        action: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -234,6 +248,23 @@ fn dispatch(cli: Cli) -> Result<Exit> {
     let env = PathEnvironment::capture();
     let paths = Paths::resolve(&env)?;
     paths.ensure_dirs()?;
+    if let Some(Command::Integration { target, action }) = &cli.command {
+        let t = integration::IntegrationTarget::parse(target).ok_or_else(|| {
+            Error::Cli(format!(
+                "unknown integration target '{target}' (context-menu, default-app, or win-search)"
+            ))
+        })?;
+        let a = integration::IntegrationAction::parse(action).ok_or_else(|| {
+            Error::Cli(format!(
+                "unknown integration action '{action}' (enable, disable, or status)"
+            ))
+        })?;
+        if a == integration::IntegrationAction::Disable {
+            let msg = integration::run_command(&paths.config, &Config::default(), t, a)?;
+            println!("{msg}");
+            return Ok(Exit::Ok);
+        }
+    }
     let cfg = Config::load(&paths.config)?;
     cfg.report_unknown(&mut std::collections::BTreeSet::new());
 
@@ -245,7 +276,8 @@ fn dispatch(cli: Cli) -> Result<Exit> {
     }
 
     let Some(cmd) = cli.command else {
-        return run_palette(&paths, &cfg, cli.background);
+        let handoff = build_launch_handoff(cli.scope_dir, cli.uri.as_deref())?;
+        return run_palette(&paths, &cfg, cli.background, handoff);
     };
 
     match cmd {
@@ -530,19 +562,72 @@ fn dispatch(cli: Cli) -> Result<Exit> {
             dismiss,
             set_policy,
         } => run_update(&paths, &cfg, check, json, dismiss, set_policy),
+        Command::Integration { target, action } => {
+            let t = integration::IntegrationTarget::parse(&target).ok_or_else(|| {
+                Error::Cli(format!(
+                    "unknown integration target '{target}' (context-menu, default-app, or win-search)"
+                ))
+            })?;
+            let a = integration::IntegrationAction::parse(&action).ok_or_else(|| {
+                Error::Cli(format!(
+                    "unknown integration action '{action}' (enable, disable, or status)"
+                ))
+            })?;
+            let msg = integration::run_command(&paths.config, &cfg, t, a)?;
+            println!("{msg}");
+            Ok(Exit::Ok)
+        }
     }
 }
 
+fn build_launch_handoff(
+    scope_dir: Option<String>,
+    uri: Option<&str>,
+) -> Result<integration::LaunchHandoff> {
+    let mut handoff = integration::LaunchHandoff::default();
+    if let Some(raw_uri) = uri {
+        let parsed = tachyon_core::search_uri::parse(raw_uri)
+            .ok_or_else(|| Error::Cli(format!("invalid search URI: {raw_uri}")))?;
+        handoff.scope = parsed.scope;
+        handoff.query = parsed.query;
+    }
+    if let Some(dir) = scope_dir {
+        let trimmed = dir.trim().trim_end_matches('"');
+        if !trimmed.is_empty() {
+            handoff.scope = Some(trimmed.to_string());
+        }
+    }
+    if let Some(scope) = handoff.scope.as_mut() {
+        let cleaned = scope.trim().trim_end_matches('"').to_string();
+        if cleaned.is_empty() {
+            handoff.scope = None;
+        } else {
+            *scope = cleaned;
+        }
+    }
+    Ok(handoff)
+}
+
 #[cfg(windows)]
-fn run_palette(paths: &Paths, _cfg: &Config, background: bool) -> Result<Exit> {
+fn run_palette(
+    paths: &Paths,
+    _cfg: &Config,
+    background: bool,
+    handoff: integration::LaunchHandoff,
+) -> Result<Exit> {
     let cache = tachyon_core::config::ConfigCache::load(&paths.config)?;
-    window::run(paths.clone(), cache, background)?;
+    window::run(paths.clone(), cache, background, handoff)?;
     Ok(Exit::Ok)
 }
 
 /// The palette window is Windows only (baseline D3); the CLI verbs work everywhere.
 #[cfg(not(windows))]
-fn run_palette(_paths: &Paths, _cfg: &Config, _background: bool) -> Result<Exit> {
+fn run_palette(
+    _paths: &Paths,
+    _cfg: &Config,
+    _background: bool,
+    _handoff: integration::LaunchHandoff,
+) -> Result<Exit> {
     Err(Error::Unsupported(
         "the palette window requires Windows; use `tachyon query` here".to_string(),
     ))
@@ -809,5 +894,36 @@ mod tests {
     fn sort_names_parse() {
         assert_eq!(parse_sort("SIZE").unwrap(), SortKey::Size);
         assert!(parse_sort("x").is_err());
+    }
+
+    #[test]
+    fn build_launch_handoff_parses_uri_and_overrides_scope_with_in() {
+        let h = build_launch_handoff(
+            None,
+            Some("search-ms:crumb=System.Generic.String%3Anotes&crumb=location:C%3A%5CDocs"),
+        )
+        .unwrap();
+        assert_eq!(h.query.as_deref(), Some("notes"));
+        assert_eq!(h.scope.as_deref(), Some(r"C:\Docs"));
+
+        let overridden = build_launch_handoff(
+            Some(r"D:\Work".to_string()),
+            Some("tachyon://search?q=readme&in=C%3A%5CDocs"),
+        )
+        .unwrap();
+        assert_eq!(overridden.query.as_deref(), Some("readme"));
+        assert_eq!(overridden.scope.as_deref(), Some(r"D:\Work"));
+
+        let err = build_launch_handoff(None, Some("https://example.com")).unwrap_err();
+        assert_eq!(err.exit(), Exit::Cli);
+    }
+
+    #[test]
+    fn build_launch_handoff_strips_stray_trailing_quote_on_drive_root() {
+        let h = build_launch_handoff(Some("C:\"".to_string()), None).unwrap();
+        assert_eq!(h.scope.as_deref(), Some("C:"));
+
+        let h2 = build_launch_handoff(Some("D:\\Work\"".to_string()), None).unwrap();
+        assert_eq!(h2.scope.as_deref(), Some(r"D:\Work"));
     }
 }

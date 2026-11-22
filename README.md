@@ -21,7 +21,22 @@ It indexes names only and sends no network traffic unless you run `tachyon updat
 
 Running `tachyon.exe` with no arguments opens the palette window right away and
 re-opens it on `Ctrl+Alt+Space` (or on a second launch of `tachyon.exe`). Pass
-`--background` to start hidden (used by `tachyon autostart enable`).
+`--background` to start hidden (used by `tachyon autostart enable`), `--in <DIR>`
+to open scoped to a folder, or `--uri <URI>` to open from a `search-ms:` or
+`tachyon:` URI.
+
+Three optional Windows integrations are off by default and can be enabled via
+`tachyon integration <target> enable` (`disable` / `status`):
+
+- `context-menu`: adds "Search with Tachyon" to the Explorer folder, background,
+  and drive right-click menus (`HKCU\Software\Classes\...`), also offered as an
+  unchecked task in the installer.
+- `default-app`: registers Tachyon under per-user Windows Default Apps for
+  `search-ms:` and `tachyon:` URIs, also offered as an unchecked task in the
+  installer.
+- `win-search`: installs a low-level keyboard hook on the hotkey thread to
+  intercept `Win+S` and `Win+F` (leaving `Win+Shift+S` and other modified combos
+  untouched).
 
 The palette uses `eframe`/`egui` on Windows and paints from
 [`crates/app/src/theme.rs`](crates/app/src/theme.rs) in five families (`uika`,

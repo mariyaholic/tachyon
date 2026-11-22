@@ -14,6 +14,7 @@ pub mod query;
 pub mod query_lang;
 pub mod rank;
 pub mod refresh;
+pub mod search_uri;
 pub mod ui_db;
 pub mod update;
 pub mod why;

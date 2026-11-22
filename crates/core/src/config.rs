@@ -66,6 +66,9 @@ pub struct Config {
     pub theme_family: ThemeFamily,
     pub autostart: bool,
     pub update_check: UpdateCheckMode,
+    pub context_menu: bool,
+    pub default_app: bool,
+    pub intercept_win_search: bool,
     /// Keys present in the file that Tachyon does not know.
     pub unknown_keys: Vec<String>,
 }
@@ -86,13 +89,16 @@ impl Default for Config {
             theme_family: ThemeFamily::Uika,
             autostart: false,
             update_check: UpdateCheckMode::Off,
+            context_menu: false,
+            default_app: false,
+            intercept_win_search: false,
             unknown_keys: Vec::new(),
         }
     }
 }
 
 /// Every key `docs/settings.md` documents.
-pub const KNOWN_KEYS: [&str; 13] = [
+pub const KNOWN_KEYS: [&str; 16] = [
     "hotkey",
     "excludes",
     "default_excludes",
@@ -106,6 +112,9 @@ pub const KNOWN_KEYS: [&str; 13] = [
     "theme_family",
     "autostart",
     "update_check",
+    "context_menu",
+    "default_app",
+    "intercept_win_search",
 ];
 
 impl Config {
@@ -144,6 +153,9 @@ impl Config {
                 "update_check" => {
                     cfg.update_check = parse_update_check(&want_string(key, value)?)?;
                 }
+                "context_menu" => cfg.context_menu = want_bool(key, value)?,
+                "default_app" => cfg.default_app = want_bool(key, value)?,
+                "intercept_win_search" => cfg.intercept_win_search = want_bool(key, value)?,
                 other => cfg.unknown_keys.push(other.to_string()),
             }
         }

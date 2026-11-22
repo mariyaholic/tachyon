@@ -39,10 +39,14 @@ Name: "{group}\Uninstall Tachyon"; Filename: "{uninstallexe}"
 [Tasks]
 Name: "autostart"; Description: "Start Tachyon hidden at sign-in"; Flags: checkedonce
 Name: "service"; Description: "Install NTFS change-journal service (fast indexing, requires admin)"; Check: IsAdminInstallMode; Flags: checkedonce
+Name: "contextmenu"; Description: "Add 'Search with Tachyon' to folder right-click menu"; Flags: unchecked
+Name: "defaultapp"; Description: "Register Tachyon in Windows Default Apps (search-ms:)"; Flags: unchecked
 Name: "weeklyupdate"; Description: "Check for updates weekly (single HEAD request, zero background polling)"; Flags: unchecked
 
 [Run]
 Filename: "{app}\tachyon.exe"; Parameters: "autostart enable"; Tasks: autostart; Flags: runhidden waituntilterminated runasoriginaluser
+Filename: "{app}\tachyon.exe"; Parameters: "integration context-menu enable"; Tasks: contextmenu; Flags: runhidden waituntilterminated runasoriginaluser
+Filename: "{app}\tachyon.exe"; Parameters: "integration default-app enable"; Tasks: defaultapp; Flags: runhidden waituntilterminated runasoriginaluser
 Filename: "{app}\tachyon.exe"; Parameters: "service remove"; Tasks: service; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
 Filename: "{app}\tachyon.exe"; Parameters: "service install"; Tasks: service; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
 Filename: "{app}\tachyon.exe"; Parameters: "service start"; Tasks: service; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
@@ -50,7 +54,9 @@ Filename: "{app}\tachyon.exe"; Parameters: "update --set-policy weekly"; Tasks: 
 Filename: "{app}\tachyon.exe"; Description: "Launch Tachyon"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-Filename: "{app}\tachyon.exe"; Parameters: "autostart disable"; Flags: runhidden waituntilterminated; RunOnceId: "DisableAutostart"
+Filename: "{app}\tachyon.exe"; Parameters: "autostart disable"; Flags: runhidden waituntilterminated runasoriginaluser; RunOnceId: "DisableAutostart"
+Filename: "{app}\tachyon.exe"; Parameters: "integration context-menu disable"; Flags: runhidden waituntilterminated runasoriginaluser; RunOnceId: "DisableContextMenu"
+Filename: "{app}\tachyon.exe"; Parameters: "integration default-app disable"; Flags: runhidden waituntilterminated runasoriginaluser; RunOnceId: "DisableDefaultApp"
 Filename: "{app}\tachyon.exe"; Parameters: "service stop"; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated; RunOnceId: "StopService"
 Filename: "{app}\tachyon.exe"; Parameters: "service remove"; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
 

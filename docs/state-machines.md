@@ -314,3 +314,23 @@ Flags (`query.rs:174-176,250-256`):
 - A single short-lived thread spawned only on `PaletteApp::show` when `should_auto_check` is true.
 - 3-second WinHTTP timeouts, `WINHTTP_DISABLE_REDIRECTS`, zero-byte body transferred on `HEAD`, and a 24-hour backoff stored on network error.
 
+## 9. Optional Windows integrations
+
+### `WinSearchFilter` (`crates/app/src/integration/win_hook.rs`)
+
+When `intercept_win_search` is `false` (default), no `WH_KEYBOARD_LL` hook is installed. When `true`, `hotkey_thread` installs `WinSearchHook` on its message loop and attaches or detaches it on `WM_REBIND` when config reloads.
+
+| Event | Condition | Action |
+|---|---|---|
+| Injected key (`LLKHF_INJECTED`) | any | `PassThrough` |
+| `VK_LWIN` / `VK_RWIN` / Ctrl / Alt / Shift | any | update held-key flag, `PassThrough` |
+| `VK_S` or `VK_F` key-down | Win held and Ctrl, Alt, Shift all up | mark key swallowed, `SwallowAndTrigger` (posts `WM_WIN_SEARCH` and injects `VK_NONAME` key-up) |
+| `VK_S` or `VK_F` key-down | Win up or any other modifier held (`Win+Shift+S`, `Ctrl+Win+F`) | `PassThrough` |
+| `VK_S` or `VK_F` key-up | matching key was marked swallowed | clear swallowed flag, `Swallow` |
+| `reset()` | called when state must clear | zero all held and swallowed flags |
+
+### Launch handoff (`--in` and `--uri`)
+
+If a second `tachyon.exe` launch carries `--in <DIR>` or `--uri <URI>` (parsed by `tachyon_core::search_uri::parse`), `single_instance` writes `tachyon-launch.json` inside `paths.home` before signaling `Local\TachyonPaletteShow`. The `tachyon-show-event` thread reads and deletes `tachyon-launch.json` on wake and forwards `scope` and `query` in `UiMsg::Show`.
+
+
