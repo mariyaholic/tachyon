@@ -91,6 +91,7 @@ pub fn run(paths: Paths, config: ConfigCache, background: bool) -> Result<()> {
             if !background {
                 ctl.on_show();
                 motion.on_show(ui::client_area_animation(), ctl.state.selected, now);
+                maybe_spawn_update_check(&ctl);
             }
             Ok(Box::new(PaletteApp {
                 ctl,
@@ -210,6 +211,7 @@ impl PaletteApp {
         // Settings reload on show (D5), and the system theme may have flipped since.
         let cfg = &self.ctl.config.config;
         ui::install_style(ctx, cfg.theme_family, cfg.theme);
+        maybe_spawn_update_check(&self.ctl);
         self.ctl.set_scope(scope);
         // Settings may have changed the hotkey: tell the hotkey thread to rebind.
         if let Ok(b) = crate::hotkey::parse(&self.ctl.config.config.hotkey) {
@@ -237,6 +239,18 @@ impl PaletteApp {
         ui::reset_drag_started();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
+}
+
+fn maybe_spawn_update_check(ctl: &PaletteController) {
+    let cfg = &ctl.config.config;
+    if cfg.update_check == tachyon_core::update::UpdateCheckMode::Off {
+        return;
+    }
+    let Some(ledger) = ctl.ledger.as_ref() else {
+        return;
+    };
+    let st = ledger.read_update_state().unwrap_or_default();
+    crate::update_check::spawn_if_due(&ctl.paths.ui_db, cfg, &st);
 }
 
 pub(crate) fn runner() -> RealRunner {
