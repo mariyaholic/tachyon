@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.1.0"
 #endif
 
 [Setup]
@@ -69,8 +69,8 @@ begin
   begin
     Exec(ExpandConstant('{sys}\sc.exe'), 'stop TachyonIdx', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(500);
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM tachyon-idx.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM tachyon-idx.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM tachyon.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 

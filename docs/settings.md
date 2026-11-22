@@ -1,9 +1,10 @@
 # Tachyon settings
 
-Settings live in `tachyon.toml` next to `sugu.sqlite` (`%LOCALAPPDATA%\uika\tachyon.toml`, or
-`$UIKA_HOME/tachyon.toml`). The file is optional. Every key is optional. The palette compares the
-file's modification time each time it opens and reloads when it changed; no watcher runs while the
-palette is hidden. `tachyon-idx` reads the file when it starts.
+Edit settings in the built-in Settings panel. Press `Ctrl+,` or click **Settings** in the palette
+header to open it. You can also edit `tachyon.toml` next to `sugu.sqlite`
+(`%LOCALAPPDATA%\uika\tachyon.toml` or `$UIKA_HOME/tachyon.toml`). The file and every key are
+optional. Each time you open the palette, Tachyon checks the file's modification time and reloads
+it if it changed. `tachyon-idx` reads the file when it starts.
 
 An unknown key is reported once on stderr and ignored. A value of the wrong type or a file that is
 not valid TOML stops the command with exit code 2 and names the key.
@@ -11,6 +12,7 @@ not valid TOML stops the command with exit code 2 and names the key.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `hotkey` | string | `"Ctrl+Alt+Space"` | Global hotkey. Modifiers `Ctrl`, `Alt`, `Shift`, `Win`; keys `A`-`Z`, `0`-`9`, `F1`-`F24`, `Space`. At least one modifier. `tachyon hotkey set Ctrl+Shift+K` rewrites this line. |
+| `hide_on_blur` | bool | `false` | Set to `true` to hide the palette when it loses focus. With `false`, the palette stays open and you can return to it from the taskbar or with `Alt+Tab`. |
 | `excludes` | list of strings | `[]` | Glob patterns (`*`, `?`) matched against the entry name and the full path. A match drops the entry and everything below it at index time. |
 | `default_excludes` | bool | `true` | Also drop the shipped list: `$Recycle.Bin`, `System Volume Information`, `\Windows\WinSxS`, `\Windows\Installer`, `node_modules`, `.git`, `\AppData\Local\Temp`. A name matches any path component. An entry starting with `\` matches that run of components anywhere below the volume or walk root. |
 | `show_hidden` | bool | `false` | Show entries with the hidden or system attribute. A query can also say `hidden:yes`. |
@@ -37,7 +39,7 @@ before running the in-place upgrade.
 
 | Input | Meaning |
 |---|---|
-| `word` | The name contains `word`. All words must match. Case, accents and Unicode normalization are ignored. |
+| `word` | Tachyon matches unquoted words against the name and can also use the path for multi-word queries. Every word must match. Tachyon ignores differences in case, accents, and Unicode normalization. |
 | `"two words"` | The name contains the exact phrase. |
 | `-word`, `-"two words"` | The name must not contain it. |
 | `ext:pdf;docx` | Extension is one of the list (files only). |
@@ -53,10 +55,11 @@ before running the in-place upgrade.
 A value that does not parse (`size:big`) is treated as an ordinary word. A query with no name word
 (`ext:pdf dm:today`) lists the newest files first.
 
-Words of one or two characters match the start of a name only. Three or more characters match
-anywhere in the name through the trigram index. Acronym matches (`vsc` for `Visual Studio Code`)
-and in-order letter matches (`ktnh` for `kotonoha`) work only against programs, launched items and
-the candidates already fetched, because the trigram index cannot search for them across all names.
+Tachyon uses the trigram index for substring matches of three or more characters. When the results
+page has room, Tachyon scans for word matches across separators and camelCase boundaries, acronyms
+such as `vsc` for `Visual Studio Code`, and letters in order such as `ktnh` for `kotonoha`.
+It allows one typo edit for terms of four to six characters and two edits for longer terms. A
+multi-word query such as `downloads resume` can match `Downloads\resume.pdf`.
 
 ## Files next to `sugu.sqlite`
 

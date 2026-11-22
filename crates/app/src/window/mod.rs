@@ -1,7 +1,7 @@
 //! The palette window (Windows only, baseline D3): an eframe app that starts hidden, shows on the
 //! global hotkey or a second launch, and paints from `theme.rs` only.
 //!
-//! Everything in this module needs a Windows run to verify; Linux builds only type-check it.
+//! Windows-only platform code.
 
 mod hotkey_thread;
 mod ui;
@@ -20,12 +20,14 @@ use tachyon_core::programs::ProgramEnv;
 use tachyon_core::update::UpdateInstallPhase;
 
 use crate::focus::{acquire_focus, WinFocus};
+use crate::hotkey::HotkeyBinding;
+use crate::indexer::IndexJobState;
 use crate::integration::LaunchHandoff;
 use crate::palette::{PaletteController, RealRunner};
 
 pub const WINDOW_TITLE: &str = "Tachyon palette";
 
-/// Messages from the hotkey and second-launch threads to the UI thread.
+/// Actions sent to the palette window.
 #[derive(Debug)]
 pub enum UiMsg {
     /// Show the palette. `scope` is the Explorer folder captured before focus moved (F22) or
@@ -34,8 +36,22 @@ pub enum UiMsg {
         scope: Option<String>,
         query: Option<String>,
     },
+    Toggle(Option<String>),
+    OpenSettings,
+    ReindexNow,
+    CheckUpdates,
+    Quit,
+    Rebind(HotkeyBinding),
     /// The hotkey could not be registered.
-    HotkeyConflict(String),
+    HotkeyConflict {
+        message: String,
+        rollback: Option<(u64, String)>,
+    },
+}
+
+struct HotkeyRebind {
+    generation: u64,
+    binding: HotkeyBinding,
 }
 
 pub struct PaletteApp {
@@ -48,10 +64,11 @@ pub struct PaletteApp {
     pending_place: bool,
     requery: bool,
     hotkey_label: String,
-    rebind: Arc<Mutex<Option<crate::hotkey::HotkeyBinding>>>,
+    rebind: Arc<Mutex<Option<HotkeyRebind>>>,
+    rebind_generation: u64,
     intercept_win_search: Arc<AtomicBool>,
     last_intercept_win_search: bool,
-    hotkey_thread: u32,
+    hotkey_thread: hotkey_thread::HotkeyThread,
     hide_requested: bool,
     motion: crate::motion::Motion,
     os_transitions_off: bool,
@@ -85,7 +102,7 @@ pub fn run(
         ])
         .with_decorations(false)
         .with_always_on_top()
-        .with_taskbar(false)
+        .with_taskbar(true)
         .with_visible(!background);
     let options = eframe::NativeOptions {
         viewport,
@@ -145,6 +162,7 @@ pub fn run(
                 requery,
                 hotkey_label: label,
                 rebind: rebind2,
+                rebind_generation: 0,
                 intercept_win_search: intercept2,
                 last_intercept_win_search: initial_intercept,
                 hotkey_thread,
@@ -177,23 +195,25 @@ fn apply_autostart_setting(config: &ConfigCache) {
 
 impl eframe::App for PaletteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.quit(ctx);
+            return;
+        }
         while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                UiMsg::Show { scope, query } => self.show(ctx, scope, query),
-                UiMsg::HotkeyConflict(text) => {
-                    // `show` runs `on_show`, which clears the notice: set it afterwards.
-                    if !self.visible {
-                        self.show(ctx, None, None);
-                    }
-                    self.ctl.state.notice = Some(text);
-                }
+            if self.handle_message(ctx, msg) {
+                return;
             }
         }
         if !self.os_transitions_off {
             // The window exists hidden from start-up, so this lands before the first show.
             if let Some(hwnd) = ui::find_window() {
+                crate::tray::apply_window_icon(hwnd);
                 ui::disable_os_transitions(hwnd);
                 self.os_transitions_off = true;
+                if !self.visible {
+                    // eframe shows the native window after rendering its first frame.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
             }
         }
         if !self.visible {
@@ -217,6 +237,9 @@ impl eframe::App for PaletteApp {
         if self.ctl.refresh_pending() {
             ctx.request_repaint_after(crate::palette::REFRESH_CHECK);
         }
+        let index_before = self.ctl.indexer.state();
+        self.requery |= self.ctl.poll_indexer();
+        self.ctl.poll_manual_update();
         if matches!(
             self.ctl.update_install_phase(),
             UpdateInstallPhase::Downloading
@@ -225,13 +248,45 @@ impl eframe::App for PaletteApp {
         ) {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
-        ui::draw(
+        let cfg = &self.ctl.config.config;
+        let (family, setting, policy) = (cfg.theme_family, cfg.theme, cfg.update_check);
+        let action = ui::draw(
             ctx,
             &mut self.ctl,
             &mut self.motion,
             &mut self.requery,
             &mut self.hide_requested,
         );
+        if action.is_some_and(|msg| self.handle_message(ctx, msg)) {
+            return;
+        }
+        let cfg = &self.ctl.config.config;
+        if (cfg.theme_family, cfg.theme) != (family, setting) {
+            ui::apply_theme(ctx, cfg.theme_family, cfg.theme);
+        }
+        if cfg.update_check != policy {
+            maybe_spawn_update_check(&self.ctl);
+        }
+        if self.sync_win_search_hook() {
+            hotkey_thread::wake(self.hotkey_thread.id);
+        }
+        let index_now = self.ctl.indexer.state();
+        if index_now != index_before {
+            ctx.request_repaint();
+        }
+        if self.ctl.indexer.is_running()
+            || matches!(
+                index_now,
+                IndexJobState::Indexing { .. }
+                    | IndexJobState::Failed {
+                        next_retry_at: Some(_),
+                        ..
+                    }
+            )
+            || self.ctl.manual_update_pending()
+        {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
 
         let focused = ctx.input(|i| i.viewport().focused);
         if focused == Some(true) {
@@ -241,7 +296,12 @@ impl eframe::App for PaletteApp {
             && self
                 .shown_at
                 .is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(400));
-        if self.hide_requested || (focused == Some(false) && self.has_focused && settled) {
+        if self.hide_requested
+            || (self.ctl.config.config.hide_on_blur
+                && focused == Some(false)
+                && self.has_focused
+                && settled)
+        {
             self.hide(ctx);
         }
     }
@@ -258,14 +318,93 @@ impl eframe::App for PaletteApp {
 }
 
 impl PaletteApp {
+    fn handle_message(&mut self, ctx: &egui::Context, message: UiMsg) -> bool {
+        if matches!(
+            message,
+            UiMsg::OpenSettings | UiMsg::CheckUpdates | UiMsg::ReindexNow
+        ) {
+            if !self.visible {
+                self.show(ctx, None, None);
+            }
+            self.pending_focus = true;
+        }
+        match message {
+            UiMsg::Show { scope, query } => self.show(ctx, scope, query),
+            UiMsg::Toggle(scope) => {
+                if self.visible {
+                    self.hide(ctx);
+                } else {
+                    self.show(ctx, scope, None);
+                }
+            }
+            UiMsg::OpenSettings => ui::set_settings_open(&mut self.ctl, true),
+            UiMsg::CheckUpdates => {
+                ui::set_settings_open(&mut self.ctl, true);
+                self.ctl.trigger_manual_update_check();
+            }
+            UiMsg::ReindexNow => self.ctl.start_indexing(),
+            UiMsg::Quit => {
+                self.quit(ctx);
+                return true;
+            }
+            UiMsg::Rebind(binding) => {
+                self.queue_rebind(binding);
+                hotkey_thread::wake(self.hotkey_thread.id);
+            }
+            UiMsg::HotkeyConflict { message, rollback } => {
+                if !self.visible {
+                    self.show(ctx, None, None);
+                }
+                let mut notice = message;
+                if let Some((generation, previous)) = rollback {
+                    // Showing the palette may have loaded a newer hotkey from the config file.
+                    if generation != self.rebind_generation {
+                        return false;
+                    }
+                    if let Err(error) = self.restore_hotkey(previous) {
+                        notice.push_str(&format!(" Could not restore the saved hotkey. {error}"));
+                    }
+                }
+                self.ctl.state.notice = Some(notice);
+            }
+        }
+        false
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.hotkey_thread.stop();
+        // Let an already queued rollback reach disk even if quit arrived before its notice.
+        while let Ok(message) = self.rx.try_recv() {
+            let UiMsg::HotkeyConflict {
+                rollback: Some((generation, previous)),
+                ..
+            } = message
+            else {
+                continue;
+            };
+            if generation == self.rebind_generation {
+                if let Err(error) = self.restore_hotkey(previous) {
+                    eprintln!("tachyon: could not restore the saved hotkey. {error}");
+                }
+            }
+        }
+    }
+
+    fn restore_hotkey(&mut self, previous: String) -> Result<()> {
+        self.hotkey_label.clone_from(&previous);
+        self.ctl.restore_hotkey(previous)
+    }
+
     fn show(&mut self, ctx: &egui::Context, scope: Option<String>, query: Option<String>) {
         // The service may have started or stopped since the palette launched.
         self.ctl.service = tachyon_idx::service::query_service_state();
         self.ctl.on_show();
         // Settings reload on show (D5), and the system theme may have flipped since.
         let cfg = &self.ctl.config.config;
-        ui::install_style(ctx, cfg.theme_family, cfg.theme);
+        ui::apply_theme(ctx, cfg.theme_family, cfg.theme);
         maybe_spawn_update_check(&self.ctl);
+        ui::set_settings_open(&mut self.ctl, false);
         self.ctl.set_scope(scope);
         if let Some(q) = query {
             self.ctl.state.input = q;
@@ -275,20 +414,13 @@ impl PaletteApp {
         let mut wake_hotkey = false;
         if let Ok(b) = crate::hotkey::parse(&self.ctl.config.config.hotkey) {
             if b.label != self.hotkey_label {
-                self.hotkey_label = b.label.clone();
-                *self.rebind.lock().unwrap_or_else(|e| e.into_inner()) = Some(b);
+                self.queue_rebind(b);
                 wake_hotkey = true;
             }
         }
-        let want_win_hook = self.ctl.config.config.intercept_win_search;
-        if want_win_hook != self.last_intercept_win_search {
-            self.last_intercept_win_search = want_win_hook;
-            self.intercept_win_search
-                .store(want_win_hook, Ordering::Release);
-            wake_hotkey = true;
-        }
+        wake_hotkey |= self.sync_win_search_hook();
         if wake_hotkey {
-            hotkey_thread::wake(self.hotkey_thread);
+            hotkey_thread::wake(self.hotkey_thread.id);
         }
         self.visible = true;
         self.has_focused = false;
@@ -301,6 +433,25 @@ impl PaletteApp {
             .on_show(ui::client_area_animation(), self.ctl.state.selected, now);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.request_repaint();
+    }
+
+    fn queue_rebind(&mut self, binding: HotkeyBinding) {
+        self.hotkey_label.clone_from(&binding.label);
+        self.rebind_generation += 1;
+        *self.rebind.lock().unwrap_or_else(|e| e.into_inner()) = Some(HotkeyRebind {
+            generation: self.rebind_generation,
+            binding,
+        });
+    }
+
+    fn sync_win_search_hook(&mut self) -> bool {
+        let enabled = self.ctl.config.config.intercept_win_search;
+        if enabled == self.last_intercept_win_search {
+            return false;
+        }
+        self.last_intercept_win_search = enabled;
+        self.intercept_win_search.store(enabled, Ordering::Release);
+        true
     }
 
     fn hide(&mut self, ctx: &egui::Context) {
