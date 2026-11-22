@@ -38,7 +38,7 @@ pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSet
     };
     v.panel_fill = c(theme::active().ground);
     v.window_fill = c(theme::active().panel);
-    v.window_stroke = Stroke::new(1.0, c(theme::active().line));
+    v.window_stroke = Stroke::new(1.0_f32, c(theme::active().line));
     v.popup_shadow = egui::epaint::Shadow::NONE;
     v.extreme_bg_color = c(theme::active().input);
     v.faint_bg_color = c(theme::active().panel);
@@ -543,7 +543,7 @@ fn update_button(ui: &mut egui::Ui, label: impl Into<String>, color: Rgb) -> egu
         egui::Button::new(egui::RichText::new(label).color(c(color)))
             .small()
             .fill(c(theme.panel_2))
-            .stroke(Stroke::new(1.0, c(theme.line))),
+            .stroke(Stroke::new(1.0_f32, c(theme.line))),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
