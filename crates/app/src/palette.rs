@@ -3,25 +3,30 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
 use tachyon_core::access::{platform_filter, AccessCache, PlatformProbe};
-use tachyon_core::config::ConfigCache;
+use tachyon_core::config::{
+    write_bool_key, write_string_key, ConfigCache, ThemeFamily, ThemeSetting,
+};
 use tachyon_core::db::{get_meta, list_volumes, open_readonly};
-use tachyon_core::exit::Result;
+use tachyon_core::exit::{Error, Result};
 use tachyon_core::fold;
 use tachyon_core::paths::Paths;
 use tachyon_core::programs::{load_programs, roots as program_roots, ProgramEnv, ProgramRoot};
 use tachyon_core::query::{query_with, QueryContext, QueryFilter, QueryResponse, QueryResultRow};
 use tachyon_core::refresh::{self, index_mark, IndexMark};
 use tachyon_core::ui_db::{query_key, UiLedger, LAUNCH_CANDIDATES};
-use tachyon_core::update::{AvailableUpdate, UpdateInstallPhase};
+use tachyon_core::update::{AvailableUpdate, UpdateCheckMode, UpdateInstallPhase};
 use tachyon_idx::service::ServiceState;
 
 use crate::actions::{execute_verb, Verb};
+use crate::hotkey::HotkeyBinding;
+use crate::indexer::{IndexJobState, IndexManager};
+use crate::update_check::UpdateCheckOutcome;
 
 /// Rows from the end of the loaded page at which the next page is requested.
 pub const LOAD_MORE_MARGIN: usize = 5;
@@ -205,6 +210,8 @@ pub struct PaletteState {
     pub status: IndexerStatus,
     pub notice: Option<String>,
     pub available_update: Option<AvailableUpdate>,
+    pub settings_open: bool,
+    pub hotkey_draft: String,
 }
 
 impl Default for PaletteState {
@@ -227,6 +234,8 @@ impl Default for PaletteState {
             },
             notice: None,
             available_update: None,
+            settings_open: false,
+            hotkey_draft: String::new(),
         }
     }
 }
@@ -396,6 +405,9 @@ pub struct PaletteController {
     pub config: ConfigCache,
     pub state: PaletteState,
     pub ledger: Option<UiLedger>,
+    pub indexer: IndexManager,
+    last_index_finished_at: Option<i64>,
+    index_ready: bool,
     conn: Option<Connection>,
     access: AccessCache<PlatformProbe>,
     programs: Vec<QueryResultRow>,
@@ -405,6 +417,7 @@ pub struct PaletteController {
     pub service: ServiceState,
     watch: Option<RefreshWatch>,
     update_install_phase: Arc<Mutex<UpdateInstallPhase>>,
+    manual_update: Option<mpsc::Receiver<Result<UpdateCheckOutcome>>>,
 }
 
 /// After a stale answer the palette asks the indexer to catch up and watches the index mark.
@@ -424,11 +437,18 @@ pub const REFRESH_GIVE_UP: Duration = Duration::from_secs(120);
 impl PaletteController {
     pub fn new(paths: Paths, config: ConfigCache, env: ProgramEnv) -> Self {
         let ledger = UiLedger::open(&paths.ui_db).ok();
+        let state = PaletteState {
+            hotkey_draft: config.config.hotkey.clone(),
+            ..Default::default()
+        };
         Self {
             paths,
             config,
-            state: PaletteState::default(),
+            state,
             ledger,
+            indexer: IndexManager::new(),
+            last_index_finished_at: None,
+            index_ready: false,
             conn: None,
             access: platform_filter(),
             programs: Vec::new(),
@@ -438,7 +458,195 @@ impl PaletteController {
             service: ServiceState::Unknown,
             watch: None,
             update_install_phase: Arc::default(),
+            manual_update: None,
         }
+    }
+
+    pub fn set_theme_family(&mut self, family: ThemeFamily) -> Result<()> {
+        write_string_key(&self.paths.config, "theme_family", family.name())?;
+        self.config.config.theme_family = family;
+        Ok(())
+    }
+
+    pub fn set_theme(&mut self, setting: ThemeSetting) -> Result<()> {
+        let value = match setting {
+            ThemeSetting::System => "system",
+            ThemeSetting::Dark => "dark",
+            ThemeSetting::Light => "light",
+        };
+        write_string_key(&self.paths.config, "theme", value)?;
+        self.config.config.theme = setting;
+        Ok(())
+    }
+
+    pub fn set_hide_on_blur(&mut self, enabled: bool) -> Result<()> {
+        write_bool_key(&self.paths.config, "hide_on_blur", enabled)?;
+        self.config.config.hide_on_blur = enabled;
+        Ok(())
+    }
+
+    pub fn set_autostart(&mut self, enabled: bool) -> Result<()> {
+        #[cfg(windows)]
+        {
+            use crate::autostart::{self, AutostartAction, RegistryStore, RunStore};
+
+            let mut store = RegistryStore;
+            let previous = store.get()?;
+            let action = if enabled {
+                AutostartAction::Enable
+            } else {
+                AutostartAction::Disable
+            };
+            autostart::run_platform(action)?;
+            self.write_registry_setting("autostart", enabled, || match previous {
+                Some(value) => store.set(&value),
+                None => store.remove(),
+            })?;
+        }
+        #[cfg(not(windows))]
+        write_bool_key(&self.paths.config, "autostart", enabled)?;
+        self.config.config.autostart = enabled;
+        Ok(())
+    }
+
+    pub fn set_hotkey(&mut self, raw: &str) -> Result<HotkeyBinding> {
+        let binding = crate::hotkey::parse(raw)?;
+        write_string_key(&self.paths.config, "hotkey", &binding.label)?;
+        self.config.config.hotkey.clone_from(&binding.label);
+        self.state.hotkey_draft.clone_from(&binding.label);
+        Ok(binding)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn restore_hotkey(&mut self, previous: String) -> Result<()> {
+        self.config.config.hotkey.clone_from(&previous);
+        self.state.hotkey_draft = previous;
+        write_string_key(&self.paths.config, "hotkey", &self.state.hotkey_draft)
+    }
+
+    pub fn set_update_policy(&mut self, mode: UpdateCheckMode) -> Result<()> {
+        write_string_key(&self.paths.config, "update_check", mode.as_str())?;
+        self.config.config.update_check = mode;
+        Ok(())
+    }
+
+    pub fn set_intercept_win_search(&mut self, enabled: bool) -> Result<()> {
+        write_bool_key(&self.paths.config, "intercept_win_search", enabled)?;
+        self.config.config.intercept_win_search = enabled;
+        Ok(())
+    }
+
+    pub fn set_context_menu(&mut self, enabled: bool) -> Result<()> {
+        use crate::integration::context_menu::{apply, is_enabled, remove};
+
+        self.set_shell_integration("context_menu", enabled, is_enabled, apply, remove)?;
+        self.config.config.context_menu = enabled;
+        Ok(())
+    }
+
+    pub fn set_default_app(&mut self, enabled: bool) -> Result<()> {
+        use crate::integration::default_app::{apply, is_enabled, remove};
+
+        self.set_shell_integration("default_app", enabled, is_enabled, apply, remove)?;
+        self.config.config.default_app = enabled;
+        Ok(())
+    }
+
+    fn set_shell_integration(
+        &self,
+        key: &str,
+        enabled: bool,
+        is_enabled: fn() -> Result<bool>,
+        apply: fn(&str) -> Result<()>,
+        remove: fn() -> Result<()>,
+    ) -> Result<()> {
+        let previous = is_enabled()?;
+        let exe = std::env::current_exe().map_err(|source| Error::Io {
+            context: "locate Tachyon executable",
+            source,
+        })?;
+        let set = |enabled| {
+            if enabled {
+                apply(&exe.to_string_lossy())
+            } else {
+                remove()
+            }
+        };
+        if let Err(error) = set(enabled) {
+            return Self::restore_registry_setting(error, || set(previous));
+        }
+        self.write_registry_setting(key, enabled, || set(previous))
+    }
+
+    fn write_registry_setting(
+        &self,
+        key: &str,
+        enabled: bool,
+        restore: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        match write_bool_key(&self.paths.config, key, enabled) {
+            Ok(()) => Ok(()),
+            Err(error) => Self::restore_registry_setting(error, restore),
+        }
+    }
+
+    fn restore_registry_setting(error: Error, restore: impl FnOnce() -> Result<()>) -> Result<()> {
+        match restore() {
+            Ok(()) => Err(error),
+            Err(restore_error) => Err(Error::Io {
+                context: "restore Windows setting",
+                source: std::io::Error::other(format!("{restore_error}. Original error: {error}")),
+            }),
+        }
+    }
+
+    pub fn trigger_manual_update_check(&mut self) {
+        if self.manual_update.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let path = self.paths.ui_db.clone();
+        match std::thread::Builder::new()
+            .name("tachyon-update-manual".into())
+            .spawn(move || {
+                let _ = tx.send(crate::update_check::run_manual_check(&path));
+            }) {
+            Ok(_) => {
+                self.manual_update = Some(rx);
+                self.state.notice = Some("Checking for updates…".into());
+            }
+            Err(error) => {
+                self.state.notice = Some(format!("Could not start update check. {error}"))
+            }
+        }
+    }
+
+    pub fn manual_update_pending(&self) -> bool {
+        self.manual_update.is_some()
+    }
+
+    pub fn poll_manual_update(&mut self) {
+        let Some(rx) = &self.manual_update else {
+            return;
+        };
+        let notice = match rx.try_recv() {
+            Ok(Ok(outcome)) => {
+                if self.ledger.is_none() {
+                    self.ledger = UiLedger::open(&self.paths.ui_db).ok();
+                }
+                self.refresh_available_update();
+                if outcome.latest <= outcome.current {
+                    "Tachyon is up to date".into()
+                } else {
+                    format!("Latest release is v{}", outcome.latest)
+                }
+            }
+            Ok(Err(error)) => format!("Update check failed. {error}"),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => "Update check ended early".into(),
+        };
+        self.manual_update = None;
+        self.state.notice = Some(notice);
     }
 
     pub fn update_install_phase(&self) -> UpdateInstallPhase {
@@ -485,16 +693,82 @@ impl PaletteController {
         if let Err(e) = self.config.reload_if_changed() {
             self.state.notice = Some(format!("settings not reloaded: {e}"));
         }
-        self.conn = open_readonly(&self.paths.db, self.config.config.busy_timeout_ms).ok();
+        self.state
+            .hotkey_draft
+            .clone_from(&self.config.config.hotkey);
         self.roots = program_roots(&self.env);
+        self.reopen_index();
+        if self.conn.is_none() {
+            self.indexer.maybe_auto_start(&self.paths.home, false);
+        }
+        if let Some(l) = &self.ledger {
+            self.state.history = l.history(200).unwrap_or_default();
+        }
+        self.refresh_available_update();
+        self.state.reset_for_show();
+        self.page = 0;
+        self.watch = None;
+    }
+
+    fn reopen_index(&mut self) {
+        self.conn = open_readonly(&self.paths.db, self.config.config.busy_timeout_ms).ok();
         self.programs = self
             .conn
             .as_ref()
             .and_then(|c| load_programs(c, &self.roots).ok())
             .unwrap_or_default();
-        if let Some(l) = &self.ledger {
-            self.state.history = l.history(200).unwrap_or_default();
+        self.refresh_index_status();
+    }
+
+    fn refresh_index_status(&mut self) {
+        self.index_ready = self.conn.as_ref().is_some_and(|conn| {
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM tachyon_files)", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(false)
+        });
+        self.state.status = self
+            .conn
+            .as_ref()
+            .and_then(|conn| derive_status(conn, self.service).ok())
+            .unwrap_or_else(|| IndexerStatus {
+                state: IndexerState::Stale {
+                    reason: "nothing is indexed yet".into(),
+                },
+                offline: 0,
+            });
+    }
+
+    pub fn index_ready(&self) -> bool {
+        self.index_ready
+    }
+
+    pub fn start_indexing(&mut self) {
+        if self.indexer.trigger_manual(&self.paths.home) {
+            self.last_index_finished_at = None;
         }
+    }
+
+    pub fn poll_indexer(&mut self) -> bool {
+        self.indexer.poll_retry(&self.paths.home);
+        self.apply_index_job_state(self.indexer.state())
+    }
+
+    fn apply_index_job_state(&mut self, state: IndexJobState) -> bool {
+        let IndexJobState::Succeeded { finished_at } = state else {
+            return false;
+        };
+        if self.last_index_finished_at == Some(finished_at) {
+            return false;
+        }
+        self.last_index_finished_at = Some(finished_at);
+        self.service = tachyon_idx::service::query_service_state();
+        self.reopen_index();
+        self.watch = None;
+        true
+    }
+
+    fn refresh_available_update(&mut self) {
         if matches!(
             self.update_install_phase(),
             UpdateInstallPhase::Idle | UpdateInstallPhase::Error(_)
@@ -511,24 +785,6 @@ impl PaletteController {
             }
             self.state.available_update = available;
         }
-        match &self.conn {
-            Some(c) => {
-                if let Ok(s) = derive_status(c, self.service) {
-                    self.state.status = s;
-                }
-            }
-            None => {
-                self.state.status = IndexerStatus {
-                    state: IndexerState::Stale {
-                        reason: "nothing is indexed yet".to_string(),
-                    },
-                    offline: 0,
-                };
-            }
-        }
-        self.state.reset_for_show();
-        self.page = 0;
-        self.watch = None;
     }
 
     fn now() -> i64 {
@@ -648,6 +904,7 @@ impl PaletteController {
         } else if let Some(x) = self.watch.as_mut() {
             x.mark = mark;
         }
+        self.refresh_index_status();
         if self.state.input.trim().is_empty() {
             return false;
         }
@@ -675,11 +932,6 @@ impl PaletteController {
                     .state
                     .selected
                     .min(self.state.results.len().saturating_sub(1));
-            }
-        }
-        if let Some(c) = &self.conn {
-            if let Ok(s) = derive_status(c, self.service) {
-                self.state.status = s;
             }
         }
         true
@@ -770,6 +1022,7 @@ pub fn pin_key_of(input: &str) -> String {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+    use tachyon_core::config::Config;
     use tachyon_core::db::{open_writer, set_meta, upsert_volume};
 
     fn row(name: &str) -> QueryResultRow {
@@ -1113,28 +1366,114 @@ mod tests {
     }
 
     #[test]
-    fn on_show_without_database_sets_stale_status() {
+    fn opening_a_missing_index_sets_stale_status() {
         let dir = std::env::temp_dir().join(format!("tachyon-pal-nodb-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = Paths::from_home(dir.clone());
         let cfg = ConfigCache::load(&paths.config).unwrap();
         let mut c = PaletteController::new(paths, cfg, ProgramEnv::default());
-        c.on_show();
+        c.reopen_index();
+        assert!(!c.index_ready());
         assert_eq!(
             c.state.status.state,
             IndexerState::Stale {
                 reason: "nothing is indexed yet".into(),
             }
         );
+        drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn on_show_loads_cached_update_availability() {
-        let dir = std::env::temp_dir().join(format!("tachyon-pal-upd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn settings_save_and_keep_the_previous_config_on_error() {
+        let dir = std::env::temp_dir().join(format!("tachyon-pal-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::from_home(dir.clone());
+        std::fs::write(&paths.config, "# User settings\nmax_results = 24\n").unwrap();
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut c = PaletteController::new(paths.clone(), cfg, ProgramEnv::default());
+
+        c.set_theme_family(ThemeFamily::Pine).unwrap();
+        c.set_theme(ThemeSetting::Light).unwrap();
+        c.set_hide_on_blur(true).unwrap();
+        c.set_intercept_win_search(true).unwrap();
+        c.set_update_policy(UpdateCheckMode::Weekly).unwrap();
+        #[cfg(not(windows))]
+        c.set_autostart(true).unwrap();
+        let binding = c.set_hotkey("alt+ctrl+h").unwrap();
+        assert_eq!(binding, crate::hotkey::parse("Ctrl+Alt+H").unwrap());
+        assert_eq!(c.state.hotkey_draft, binding.label);
+
+        let saved = Config::load(&paths.config).unwrap();
+        assert_eq!(saved, c.config.config);
+        assert_eq!(saved.theme_family, ThemeFamily::Pine);
+        assert_eq!(saved.theme, ThemeSetting::Light);
+        assert_eq!(saved.update_check, UpdateCheckMode::Weekly);
+        assert_eq!(saved.hotkey, "Ctrl+Alt+H");
+        assert!(saved.hide_on_blur);
+        assert!(saved.intercept_win_search);
+        #[cfg(not(windows))]
+        assert!(saved.autostart);
+        assert_eq!(saved.max_results, 24);
+        let original = std::fs::read_to_string(&paths.config).unwrap();
+        assert!(original.contains("# User settings"));
+        assert!(c.set_hotkey("Ctrl+").is_err());
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), original);
+
+        c.set_hotkey("Ctrl+Alt+J").unwrap();
+        c.restore_hotkey(saved.hotkey.clone()).unwrap();
+        assert_eq!(c.state.hotkey_draft, saved.hotkey);
+        assert_eq!(c.config.config, saved);
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), original);
+
+        let invalid = "theme = [";
+        std::fs::write(&paths.config, invalid).unwrap();
+        assert!(c.set_theme(ThemeSetting::Dark).is_err());
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), invalid);
+        assert_eq!(c.config.config, saved);
+        drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn poll_indexer_refreshes_a_new_success_once_and_keeps_search_input() {
+        let (dir, mut writer) = db("index-success");
+        let paths = Paths::from_home(dir.clone());
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut c = PaletteController::new(paths, cfg, ProgramEnv::default());
+        assert!(!c.poll_indexer());
+        assert!(!c.index_ready());
+        assert!(c.conn.is_none());
+
+        let tree = dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("report.pdf"), b"pdf").unwrap();
+        tachyon_idx::walk::walk_directory(
+            &mut writer,
+            &tree,
+            &tachyon_idx::walk::WalkOptions::default(),
+            1,
+        )
+        .unwrap();
+        drop(writer);
+        c.state.input = "report".into();
+        let success = IndexJobState::Succeeded { finished_at: 42 };
+        assert!(c.apply_index_job_state(success.clone()));
+        assert!(c.index_ready());
+        assert_eq!(c.state.status.state, IndexerState::WalkOnly);
+        assert_eq!(c.state.input, "report");
+        c.search().unwrap();
+        assert_eq!(c.state.results[0].name, "report.pdf");
+        assert!(!c.apply_index_job_state(success));
+        drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn on_show_loads_cached_update_availability() {
+        let (dir, conn) = db("update");
+        drop(conn);
         let paths = Paths::from_home(dir.clone());
         let cfg = ConfigCache::load(&paths.config).unwrap();
         let mut c = PaletteController::new(paths, cfg, ProgramEnv::default());

@@ -8,6 +8,8 @@
 //!   SQLite progress budget; a stopped scan returns what it found with `more = true`.
 //! - Filter driver: no name term (`ext:pdf dm:today`). Newest files first through the partial
 //!   `mtime` index (directories only with `kind:dir`).
+//! - When the name driver leaves room on the page, a scan searches for fuzzy filename matches
+//!   and words found in the full path within the same wall-clock budget.
 //!
 //! Candidates are capped at `(offset + limit) * 8` (clamped), so paging re-runs the plan with a
 //! larger cap.
@@ -23,13 +25,13 @@ use serde::Serialize;
 use crate::access::{parent_dir, AccessFilter};
 use crate::attrs;
 use crate::db::{list_volumes, map_sqlite_err, resolve_frn_path, VolumeRow};
-use crate::exit::Result;
+use crate::exit::{Error, Result};
 use crate::fold;
 use crate::paths::FrnCache;
 use crate::programs::{self, ProgramRoot};
 use crate::query_lang::{self, DateCtx, KindFilter, QueryPlan};
 use crate::rank::{
-    cmp_ranked, cmp_recent, score_folded, score_fuzzy, MatchTier, RankSignals, SearchHit,
+    cmp_ranked, cmp_recent, score_name_folded, FuzzyTerm, MatchTier, RankSignals, SearchHit,
 };
 
 pub const DEFAULT_LIMIT: usize = 50;
@@ -48,6 +50,12 @@ enum Budget {
     Until(Instant),
     /// Progress-handler calls per statement (tests).
     Calls(u32),
+}
+
+impl Budget {
+    fn expired(self) -> bool {
+        matches!(self, Self::Until(deadline) if Instant::now() >= deadline)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -164,6 +172,7 @@ pub fn query_with(
         filter.limit
     };
     let offset = filter.offset;
+    let want = offset.saturating_add(limit);
     let date = ctx.date.unwrap_or_else(DateCtx::now);
     let plan = query_lang::parse_with(raw_query, &date);
     let mut resp = QueryResponse {
@@ -187,7 +196,7 @@ pub fn query_with(
         offline
     };
     let show_hidden = filter.show_hidden || plan.hidden;
-    let cap = ((offset + limit).saturating_mul(8)).clamp(200, 4_000) as i64;
+    let cap = want.saturating_mul(8).clamp(200, 4_000) as i64;
     let budget = match ctx.scan_budget_calls {
         Some(n) => Budget::Calls(n),
         None => Budget::Until(Instant::now() + ctx.scan_budget.unwrap_or(DEFAULT_SCAN_BUDGET)),
@@ -198,7 +207,7 @@ pub fn query_with(
 
     let fetched = fetch_candidates(conn, &plan, show_hidden, &offline, cap, budget, &volumes)?;
     let capped = fetched.rows.len() as i64 >= cap;
-    let stopped = fetched.stopped;
+    let mut stopped = fetched.stopped;
 
     let root_filter = filter
         .root
@@ -212,17 +221,82 @@ pub fn query_with(
     for row in fetched.rows {
         let name_key = fold::search_key(&row.name);
         let path_key = fold::key(&row.path);
-        if !row_matches(&plan, &row, &name_key, &path_key, show_hidden) {
+        if !row_matches(&plan, &row, &name_key, show_hidden)
+            || !path_matches(&plan, &path_key)
+            || !outer_filters(&row, &path_key, kind_filter, root_filter.as_deref())
+        {
             continue;
         }
-        if !outer_filters(&row, &path_key, kind_filter, root_filter.as_deref()) {
+        let Some(tier) = all_terms_tier(&row.name, &name_key, terms.iter().copied()) else {
             continue;
-        }
-        let tier = combine_tier(&name_key, &terms);
+        };
         if !seen.insert(path_key.clone()) {
             continue;
         }
         cands.push(make_cand(row, name_key, &path_key, tier, ctx));
+    }
+
+    let fuzzy_words: Vec<_> = plan.words.iter().map(|w| FuzzyTerm::new(w)).collect();
+    if !fuzzy_words.is_empty() && cands.len() < want {
+        let indexed: HashSet<_> = cands.iter().map(|c| (c.hit.volume_id, c.hit.frn)).collect();
+        let can_match_path = terms.len() > 1;
+        let fts_term = plan.fts_term();
+        let ascii_fts_term = fts_term.filter(|t| t.is_ascii());
+        let short = terms.len() == 1 && fts_term.is_none();
+        let mut added = 0;
+        let Where { conds, args } = sql_filters(&plan, show_hidden, &offline);
+        let sql = format!(
+            "SELECT f.volume_id, f.frn, f.name, NULL, f.kind, f.size, f.mtime, f.attrs
+             FROM tachyon_files f{}",
+            where_clause(&conds)
+        );
+        stopped |= visit_rows(conn, &sql, args, true, budget, &volumes, |mut row, path| {
+            if indexed.contains(&(row.volume_id, row.frn)) {
+                return Ok(false);
+            }
+            let name_key = fold::search_key(&row.name);
+            if !row_matches(&plan, &row, &name_key, show_hidden) {
+                return Ok(false);
+            }
+            let phrases = plan.phrases.iter().map(String::as_str);
+            let Some(phrase_tier) = all_terms_tier(&row.name, &name_key, phrases) else {
+                return Ok(false);
+            };
+            let name_tier = relaxed_name_tier(&row.name, &name_key, &fuzzy_words, short);
+            if name_tier.is_none() && !can_match_path {
+                return Ok(false);
+            }
+            if name_tier.is_some_and(|tier| tier <= MatchTier::Substring)
+                && ascii_fts_term.is_some_and(|t| name_key.contains(t))
+            {
+                // ASCII literal matches come from the trigram index.
+                return Ok(false);
+            }
+            row.path = path()?;
+            let path_key = fold::path_key(&row.path);
+            if seen.contains(&path_key)
+                || !path_matches(&plan, &path_key)
+                || !outer_filters(&row, &path_key, kind_filter, root_filter.as_deref())
+            {
+                return Ok(false);
+            }
+            let tier = if let Some(tier) = name_tier {
+                tier.max(phrase_tier)
+            } else {
+                let folded_path = fold::search_key(&row.path);
+                if !fuzzy_words.iter().all(|word| {
+                    folded_path.contains(word.folded)
+                        || relaxed_word_tier(&row.name, &name_key, word).is_some()
+                }) {
+                    return Ok(false);
+                }
+                MatchTier::Path
+            };
+            seen.insert(path_key.clone());
+            cands.push(make_cand(row, name_key, &path_key, tier, ctx));
+            added += 1;
+            Ok(added >= cap)
+        })?;
     }
 
     if plan.has_name_terms() && plan.is_name_only() {
@@ -242,9 +316,9 @@ pub fn query_with(
                 continue;
             }
             let tier = if plan.words.len() == 1 && plan.phrases.is_empty() {
-                score_fuzzy(&row.name, &plan.words[0])
+                fuzzy_words[0].score(&row.name, &name_key)
             } else {
-                all_terms_tier(&name_key, &terms)
+                all_terms_tier(&row.name, &name_key, terms.iter().copied())
             };
             let Some(tier) = tier else { continue };
             seen.insert(path_key.clone());
@@ -256,7 +330,6 @@ pub fn query_with(
         plan.has_name_terms() && terms.iter().map(|t| t.chars().count()).sum::<usize>() <= 4;
     sort_cands(&mut cands, filter.sort, plan.has_name_terms(), boost);
 
-    let want = offset + limit;
     let mut accepted: Vec<Cand> = Vec::new();
     let mut exhausted = true;
     for c in cands {
@@ -354,18 +427,43 @@ fn sort_cands(cands: &mut [Cand], sort: SortKey, has_terms: bool, boost: bool) {
     }
 }
 
-/// Worst tier over the terms; `Substring` when there are none.
-fn combine_tier(name_key: &str, terms: &[&str]) -> MatchTier {
-    all_terms_tier(name_key, terms).unwrap_or(MatchTier::Substring)
+fn all_terms_tier<'a>(
+    name: &str,
+    name_key: &str,
+    mut terms: impl Iterator<Item = &'a str>,
+) -> Option<MatchTier> {
+    terms.try_fold(MatchTier::Exact, |worst, term| {
+        Some(worst.max(score_name_folded(name, name_key, term)?))
+    })
 }
 
-fn all_terms_tier(name_key: &str, terms: &[&str]) -> Option<MatchTier> {
-    let mut worst: Option<MatchTier> = None;
-    for t in terms {
-        let tier = score_folded(name_key, t)?;
-        worst = Some(worst.map_or(tier, |w| w.max(tier)));
+fn relaxed_name_tier(
+    name: &str,
+    name_key: &str,
+    words: &[FuzzyTerm<'_>],
+    short: bool,
+) -> Option<MatchTier> {
+    words.iter().try_fold(MatchTier::Exact, |worst, word| {
+        let tier = relaxed_word_tier(name, name_key, word)?;
+        // A short name term can match a prefix, a word start or initials.
+        if short && tier > MatchTier::WordStart && tier != MatchTier::Acronym {
+            return None;
+        }
+        Some(worst.max(tier))
+    })
+}
+
+fn relaxed_word_tier(name: &str, name_key: &str, word: &FuzzyTerm<'_>) -> Option<MatchTier> {
+    // A separator followed by digits identifies a literal number or version in a filename.
+    if word
+        .folded
+        .split(['_', '-', '.'])
+        .skip(1)
+        .any(|part| part.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return score_name_folded(name, name_key, word.folded);
     }
-    Some(worst.unwrap_or(MatchTier::Substring))
+    word.score(name, name_key)
 }
 
 fn outer_filters(
@@ -388,27 +486,12 @@ fn outer_filters(
     true
 }
 
-fn row_matches(
-    plan: &QueryPlan,
-    row: &QueryResultRow,
-    name_key: &str,
-    path_key: &str,
-    show_hidden: bool,
-) -> bool {
+fn row_matches(plan: &QueryPlan, row: &QueryResultRow, name_key: &str, show_hidden: bool) -> bool {
     if !show_hidden && attrs::is_hidden_or_system(row.attrs) {
-        return false;
-    }
-    if !plan.name_terms().all(|t| name_key.contains(t)) {
         return false;
     }
     if plan.negs.iter().any(|n| name_key.contains(n.as_str())) {
         return false;
-    }
-    if !plan.path_frags.is_empty() {
-        let p = fold::search_key(path_key).replace('/', "\\");
-        if !plan.path_frags.iter().all(|f| p.contains(f.as_str())) {
-            return false;
-        }
     }
     match plan.kind {
         Some(KindFilter::Dir) if row.kind != "dir" => return false,
@@ -437,6 +520,14 @@ fn row_matches(
         }
     }
     true
+}
+
+fn path_matches(plan: &QueryPlan, path_key: &str) -> bool {
+    if plan.path_frags.is_empty() {
+        return true;
+    }
+    let p = fold::search_key(path_key).replace('/', "\\");
+    plan.path_frags.iter().all(|f| p.contains(f.as_str()))
 }
 
 /// Offline volume ids and whether any volume has a partial size fill.
@@ -539,6 +630,14 @@ fn like_escape(s: &str) -> String {
         .replace('_', "\\_")
 }
 
+fn where_clause(conds: &[String]) -> String {
+    if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conds.join(" AND "))
+    }
+}
+
 fn fetch_candidates(
     conn: &Connection,
     plan: &QueryPlan,
@@ -565,7 +664,7 @@ fn fetch_candidates(
              JOIN tachyon_files f ON f.volume_id = fts.volume_id AND f.frn = fts.frn
              WHERE tachyon_fts MATCH ?{extra} LIMIT ?"
         );
-        let mut got = run_rows(conn, &sql, args, None, budget, volumes)?;
+        let mut got = run_rows(conn, &sql, args, false, budget, volumes)?;
         if got.rows.len() as i64 >= cap && !got.stopped {
             // The cap cut the match list in storage order, so the exact or prefix match of a
             // common word can lie beyond it. Fetch those first, shortest names first (an exact
@@ -585,7 +684,7 @@ fn fetch_candidates(
                  WHERE tachyon_fts MATCH ? AND substr(tachyon_match(f.name), 1, ?) = ?{extra}
                  ORDER BY length(f.name) LIMIT ?"
             );
-            let first = run_rows(conn, &sql, args, None, budget, volumes)?;
+            let first = run_rows(conn, &sql, args, false, budget, volumes)?;
             let seen: HashSet<(i64, i64)> =
                 first.rows.iter().map(|r| (r.volume_id, r.frn)).collect();
             got.rows.retain(|r| !seen.contains(&(r.volume_id, r.frn)));
@@ -597,10 +696,8 @@ fn fetch_candidates(
         if !got.rows.is_empty() || term.is_ascii() {
             return Ok(got);
         }
-        // The trigram tokenizer keeps every character, so an empty match for an ASCII term is a
-        // true miss and a typo must not cost a table scan. Case and normalization folding differ
-        // between the tokenizer and `tachyon_match` only outside ASCII, so only there can a row
-        // match one and not the other: scan instead.
+        // Outside ASCII, the tokenizer and `tachyon_match` can fold the same term differently.
+        // Check for a literal match before trying the relaxed scan.
         let mut args = vec![Value::Text(term.to_string())];
         args.extend(w.args.iter().cloned());
         args.push(Value::Integer(cap));
@@ -610,11 +707,11 @@ fn fetch_candidates(
             format!(" AND {}", w.conds.join(" AND "))
         };
         let sql = format!(
-            "SELECT f.volume_id, f.frn, f.parent_frn, f.name, f.kind, f.size, f.mtime, f.attrs
+            "SELECT f.volume_id, f.frn, f.name, NULL, f.kind, f.size, f.mtime, f.attrs
              FROM tachyon_files f
              WHERE instr(tachyon_match(f.name), ?) > 0{extra} LIMIT ?"
         );
-        return run_rows(conn, &sql, args, Some(()), budget, volumes);
+        return run_rows(conn, &sql, args, true, budget, volumes);
     }
 
     let mut conds = w.conds.clone();
@@ -633,28 +730,49 @@ fn fetch_candidates(
     }
     args.extend(w.args.iter().cloned());
     args.push(Value::Integer(cap));
-    let where_sql = if conds.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", conds.join(" AND "))
-    };
     let sql = format!(
-        "SELECT f.volume_id, f.frn, f.parent_frn, f.name, f.kind, f.size, f.mtime, f.attrs
-         FROM tachyon_files f{where_sql}{order} LIMIT ?"
+        "SELECT f.volume_id, f.frn, f.name, NULL, f.kind, f.size, f.mtime, f.attrs
+         FROM tachyon_files f{}{order} LIMIT ?",
+        where_clause(&conds)
     );
-    run_rows(conn, &sql, args, Some(()), budget, volumes)
+    run_rows(conn, &sql, args, true, budget, volumes)
 }
 
-/// Runs a candidate statement under the progress budget. `scan` is `Some` for `tachyon_files`
-/// scans, whose rows carry `parent_frn` and need their path resolved.
 fn run_rows(
     conn: &Connection,
     sql: &str,
     args: Vec<Value>,
-    scan: Option<()>,
+    resolve_path: bool,
     budget: Budget,
     volumes: &HashMap<i64, VolumeRow>,
 ) -> Result<Fetched> {
+    let mut rows = Vec::new();
+    let stopped = visit_rows(
+        conn,
+        sql,
+        args,
+        resolve_path,
+        budget,
+        volumes,
+        |mut row, path| {
+            row.path = path()?;
+            rows.push(row);
+            Ok(false)
+        },
+    )?;
+    Ok(Fetched { rows, stopped })
+}
+
+/// Visits rows under the progress budget. The visitor resolves paths only when it needs them.
+fn visit_rows(
+    conn: &Connection,
+    sql: &str,
+    args: Vec<Value>,
+    resolve_path: bool,
+    budget: Budget,
+    volumes: &HashMap<i64, VolumeRow>,
+    mut visit: impl FnMut(QueryResultRow, &mut dyn FnMut() -> Result<String>) -> Result<bool>,
+) -> Result<bool> {
     match budget {
         Budget::Calls(limit) => {
             let mut calls = 0u32;
@@ -673,81 +791,62 @@ fn run_rows(
             );
         }
     }
-    let out = collect_rows(conn, sql, args, scan.is_some(), volumes);
-    conn.progress_handler(0, None::<fn() -> bool>);
-    out
-}
-
-fn collect_rows(
-    conn: &Connection,
-    sql: &str,
-    args: Vec<Value>,
-    scan: bool,
-    volumes: &HashMap<i64, VolumeRow>,
-) -> Result<Fetched> {
-    let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
-    let mut rows = stmt
-        .query(params_from_iter(args.iter()))
-        .map_err(map_sqlite_err)?;
-    let mut out = Vec::new();
-    let mut stopped = false;
-    let mut cache = FrnCache::default();
-    loop {
-        let row = match rows.next() {
-            Ok(Some(r)) => r,
-            Ok(None) => break,
-            Err(rusqlite::Error::SqliteFailure(e, _))
-                if e.code == ErrorCode::OperationInterrupted =>
-            {
-                stopped = true;
-                break;
-            }
-            Err(e) => return Err(map_sqlite_err(e)),
-        };
-        let res = (|| -> rusqlite::Result<QueryResultRow> {
-            let volume_id: i64 = row.get(0)?;
-            let frn: i64 = row.get(1)?;
-            if scan {
+    let out = (|| {
+        let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
+        let mut rows = stmt
+            .query(params_from_iter(args.iter()))
+            .map_err(map_sqlite_err)?;
+        let mut cache = FrnCache::default();
+        while !budget.expired() {
+            let Some(row) = rows.next().map_err(map_sqlite_err)? else {
+                return Ok(false);
+            };
+            let item = (|| -> rusqlite::Result<QueryResultRow> {
                 Ok(QueryResultRow {
-                    volume_id,
-                    frn,
-                    name: row.get(3)?,
+                    volume_id: row.get(0)?,
+                    frn: row.get(1)?,
+                    name: row.get(2)?,
                     path: String::new(),
                     kind: row.get(4)?,
                     size: row.get(5)?,
                     mtime: row.get(6)?,
                     attrs: row.get(7)?,
                 })
-            } else {
-                Ok(QueryResultRow {
-                    volume_id,
-                    frn,
-                    name: row.get(2)?,
-                    path: row.get(3)?,
-                    kind: row.get(4)?,
-                    size: row.get(5)?,
-                    mtime: row.get(6)?,
-                    attrs: row.get(7)?,
-                })
-            }
-        })();
-        let mut item = res.map_err(map_sqlite_err)?;
-        if scan {
-            let Some(vol) = volumes.get(&item.volume_id) else {
+            })()
+            .map_err(map_sqlite_err)?;
+            let (volume_id, frn) = (item.volume_id, item.frn);
+            let volume = volumes.get(&volume_id);
+            if resolve_path && volume.is_none() {
                 continue;
+            }
+            let mut path = || {
+                if let Some(vol) = volume.filter(|_| resolve_path) {
+                    return resolve_frn_path(
+                        conn,
+                        &mut cache,
+                        volume_id,
+                        frn,
+                        &vol.mount,
+                        vol.root_frn,
+                    );
+                }
+                row.get(3).map_err(map_sqlite_err)
             };
-            item.path = resolve_frn_path(
-                conn,
-                &mut cache,
-                item.volume_id,
-                item.frn,
-                &vol.mount,
-                vol.root_frn,
-            )?;
+            if visit(item, &mut path)? {
+                return Ok(true);
+            }
         }
-        out.push(item);
+        Ok(true)
+    })();
+    conn.progress_handler(0, None::<fn() -> bool>);
+    match out {
+        Err(Error::Db(rusqlite::Error::SqliteFailure(e, _)))
+            if e.code == ErrorCode::OperationInterrupted =>
+        {
+            Ok(true)
+        }
+        result => result,
     }
-    Ok(Fetched { rows: out, stopped })
 }
 
 #[cfg(test)]
@@ -920,6 +1019,107 @@ mod tests {
     }
 
     #[test]
+    fn relaxed_scan_finds_typos_abbreviations_and_separator_spanning_terms() {
+        let (dir, conn) = db("vague");
+        let vol = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        for (i, name) in [
+            "tachyon.exe",
+            "tacyon.txt",
+            "resume.pdf",
+            "package.json",
+            "README.md",
+            "my_budget_2025.xlsx",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(
+                &conn,
+                vol,
+                10 + i as i64,
+                &file(name),
+                &format!(r"C:\{name}"),
+            );
+        }
+        let c = ro(&dir);
+        let filter = QueryFilter::default();
+        let ranked = query_index(&c, "tacyon", &filter).unwrap();
+        assert_eq!(names(&ranked), ["tacyon.txt", "tachyon.exe"]);
+        for (query, expected) in [
+            ("resuem", "resume.pdf"),
+            ("pkgjs", "package.json"),
+            ("pj", "package.json"),
+            ("bu", "my_budget_2025.xlsx"),
+            ("rmd", "README.md"),
+            ("tyn", "tachyon.exe"),
+            ("my bud", "my_budget_2025.xlsx"),
+            ("my budget", "my_budget_2025.xlsx"),
+            ("mb25", "my_budget_2025.xlsx"),
+            ("budget2025", "my_budget_2025.xlsx"),
+        ] {
+            let r = query_index(&c, query, &filter).unwrap();
+            assert!(names(&r).contains(&expected), "{query}: {:?}", names(&r));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_words_fill_the_page_after_filename_matches() {
+        let (dir, conn) = db("path_words");
+        let vol = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        for (frn, parent, name, path) in [
+            (6, 5, "Users", r"C:\Users"),
+            (7, 6, "me", r"C:\Users\me"),
+            (8, 7, "Downloads", r"C:\Users\me\Downloads"),
+        ] {
+            put(
+                &conn,
+                vol,
+                frn,
+                &Seed {
+                    parent,
+                    kind: "dir",
+                    size: None,
+                    ..file(name)
+                },
+                path,
+            );
+        }
+        let path = r"C:\Users\me\Downloads\resume.pdf";
+        put(
+            &conn,
+            vol,
+            10,
+            &Seed {
+                parent: 8,
+                ..file("resume.pdf")
+            },
+            path,
+        );
+        put(
+            &conn,
+            vol,
+            11,
+            &file("downloads_resume.pdf"),
+            r"C:\Users\downloads_resume.pdf",
+        );
+
+        let c = ro(&dir);
+        let r = query_index(&c, "downloads resume ext:pdf", &QueryFilter::default()).unwrap();
+        assert_eq!(names(&r), ["downloads_resume.pdf", "resume.pdf"]);
+        assert_eq!(r.results[1].path, path);
+
+        let one = QueryFilter {
+            limit: 1,
+            ..Default::default()
+        };
+        let r = query_index(&c, "downloads resume", &one).unwrap();
+        assert_eq!(names(&r), ["downloads_resume.pdf"]);
+        assert_eq!(r.total_hint, Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn phrase_and_path_fragment() {
         let (dir, _w) = fixture("phrase");
         let c = ro(&dir);
@@ -1043,6 +1243,9 @@ mod tests {
         };
         let r = query_with(&c, "zz", &QueryFilter::default(), &mut ctx).unwrap();
         assert!(r.more, "an interrupted scan must say there may be more");
+        assert!(r.total_hint.is_none());
+        let r = query_with(&c, "zzzz", &QueryFilter::default(), &mut ctx).unwrap();
+        assert!(r.more, "the relaxed scan also has a budget");
         assert!(r.total_hint.is_none());
         let mut ctx = QueryContext::default();
         let r = query_with(&c, "x59", &QueryFilter::default(), &mut ctx).unwrap();
@@ -1274,7 +1477,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_fts_match_scans_only_for_non_ascii_terms() {
+    fn empty_fts_recovers_literal_matches_for_non_ascii_terms() {
         let (dir, conn) = db("fallback");
         let vol = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
         // Rows present in tachyon_files but missing from FTS: only a scan can find them.
@@ -1290,18 +1493,14 @@ mod tests {
             .unwrap();
         }
         let c = ro(&dir);
-        // ASCII term: the empty FTS match is final, no scan runs.
+        // An ASCII literal requires an FTS entry.
         let r = query_index(&c, "lonely_file", &QueryFilter::default()).unwrap();
-        assert!(r.results.is_empty(), "an ASCII miss must not scan");
+        assert!(r.results.is_empty());
         assert_eq!(r.total_hint, Some(0));
-        // An accented term folds to ASCII (`angstrom`), so it follows the ASCII rule too.
+        // The accented term still folds to an ASCII literal.
         let r = query_index(&c, "ångström", &QueryFilter::default()).unwrap();
-        assert!(
-            r.results.is_empty(),
-            "a term that folds to ASCII must not scan"
-        );
-        // A term that stays non-ASCII after folding: tokenizer and tachyon_match can disagree,
-        // so the scan runs.
+        assert!(r.results.is_empty());
+        // The tokenizer and tachyon_match can disagree on a term that stays non-ASCII.
         let r = query_index(&c, "straße", &QueryFilter::default()).unwrap();
         assert_eq!(names(&r), vec!["Straße notes.txt"]);
         let _ = std::fs::remove_dir_all(&dir);

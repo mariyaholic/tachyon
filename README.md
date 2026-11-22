@@ -19,7 +19,7 @@ The installer defaults to `%LOCALAPPDATA%\Programs\Tachyon` for a per-user
 install, or `C:\Program Files\Tachyon` when installing for all users with the
 optional NTFS change-journal service.
 
-To upgrade an existing installation such as v1.0.0, run the new setup EXE. Setup
+To upgrade from v1.0.0 or v1.0.1 to v1.1.0, run the new setup EXE. Setup
 closes Tachyon, stops the indexer service if installed, and replaces the binaries
 in place. It keeps your configuration and index, then relaunches Tachyon if
 you leave **Launch Tachyon** selected.
@@ -31,7 +31,27 @@ palette. Pass `--background` to start hidden (used by `tachyon autostart enable`
 `--in <DIR>` to scope to a folder, or `--uri <URI>` for `search-ms:` and
 `tachyon:` links.
 
-Queries fold case and accents:
+In v1.1.0, the open palette has a taskbar icon. With `hide_on_blur = false`
+(the default), you can click another window and return to Tachyon from the
+taskbar or with `Alt+Tab`.
+
+Left-click the native Windows system tray icon to toggle the palette. Right-click
+it for **Open Tachyon**, **Settings**, **Re-index now**, **Check for updates**,
+and **Quit Tachyon**. Click **Settings** in the palette header or press `Ctrl+,`
+to open the Settings panel. Click **Hide** or press `Esc` to hide the palette.
+Click **×** or press `Ctrl+Q` to quit Tachyon.
+
+If no index exists yet, Tachyon starts indexing automatically and makes up to
+three attempts. It waits 5 s after the first failure and 15 s after the second.
+It stops after the third failure, before the 45 s delay in the backoff schedule.
+Use **Index now**, **Retry indexing**, or **Re-index now** to start on demand.
+
+### Search
+
+Tachyon matches words across separators and camelCase boundaries. It also
+matches acronyms and subsequences (letters in order), tolerates one or two edits
+depending on term length, and lets you combine folder and file names in a
+multi-word query. Search ignores case and accents.
 
 - `word`, `"exact phrase"`, `-word`, `-"phrase"`
 - `ext:pdf;docx`, `kind:file`, `kind:dir`, `hidden:yes`
@@ -43,19 +63,22 @@ Run `tachyon why <path>` to check why a file is or is not findable. Results rank
 by per-query pins, match tier, program boost, launch frequency, shorter path,
 and modified time.
 
-### Themes & optional integrations
+### Settings and integrations
 
-The palette paints from [`crates/app/src/theme.rs`](crates/app/src/theme.rs) in
-five families (`uika`, `tachyon`, `astra`, `pine`, `midnight`) with `system`,
-`dark`, or `light` faces in `tachyon.toml`, using embedded Archivo Regular
-(`crates/app/assets/fonts/`, SIL OFL 1.1).
+In the built-in Settings panel, choose a theme family and light, dark, or system
+mode. Set the hotkey and update policy, choose whether to hide on blur or start
+at sign-in, manage Windows integrations, and start a re-index.
 
-Three Windows integrations are off by default and can be toggled via
-`tachyon integration <target> enable|disable|status` (or in `tachyon.toml`):
+The palette uses embedded Archivo Regular (`crates/app/assets/fonts/`, SIL OFL
+1.1) and defines five theme families (`uika`, `tachyon`, `astra`, `pine`, and
+`midnight`) in [`crates/app/src/theme.rs`](crates/app/src/theme.rs).
 
-- `context-menu`: adds "Search with Tachyon" to Explorer folder, background, and drive menus.
-- `default-app`: registers Tachyon in per-user Windows Default Apps for `search-ms:` and `tachyon:` URIs.
-- `win-search`: intercepts `Win+S` and `Win+F` via a low-level keyboard hook (leaving `Win+Shift+S` untouched).
+The three Windows integrations are off by default. You can also configure them
+in `tachyon.toml` or use `tachyon integration <target> enable|disable|status`.
+
+- Enable `context-menu` to add "Search with Tachyon" to Explorer folder, background, and drive menus.
+- Enable `default-app` to register Tachyon in per-user Windows Default Apps for `search-ms:` and `tachyon:` URIs.
+- Enable `win-search` to open Tachyon with `Win+S` and `Win+F` via a low-level keyboard hook. The hook handles these shortcuts when Ctrl, Alt, and Shift are released.
 
 ### Updates
 

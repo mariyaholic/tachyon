@@ -187,13 +187,20 @@ only (`service.rs:143,150`).
 | P2 | process start | no `--background` | shown, `on_show` run, focus and placement pending | `window/mod.rs:84-98` |
 | P3 | hidden | `UiMsg::Show` (hotkey or second launch) | `show`: `on_show`, scope set, rebind check, `visible = true`, `Visible(true)` command | `window/mod.rs:127,177-195` |
 | P4 | hidden | `UiMsg::HotkeyConflict` | notice set, then `show` | `window/mod.rs:129-132` |
-| P5 | shown | Escape, a verb, or a double-click | `hide_requested`, then `hide`: `visible = false`, `Visible(false)` | `window/mod.rs:156-162,197-201` |
-| P6 | shown | the window loses focus after `has_focused` is set and more than 400 ms have passed since the focus request | `hide` | `window/mod.rs` `PaletteApp::update` |
+| P5 | shown | **Hide**, `Esc`, a verb, or a double-click | `hide_requested`, then `hide`: `visible = false`, `Visible(false)` | `window/mod.rs` |
+| P6 | shown | The window loses focus with `hide_on_blur = true`, `has_focused` set, and the focus request settled. | The palette hides. | `window/mod.rs` `PaletteApp::update` |
 | P7 | shown | `UiMsg::Show` | `show` again: input cleared, results cleared | `window/mod.rs:177` |
+| P19 | hidden or shown | `UiMsg::Toggle` | The palette opens if hidden and hides if shown. | `window/mod.rs` |
+| P20 | hidden or shown | `UiMsg::OpenSettings` | Tachyon opens the palette if needed and displays Settings. | `window/mod.rs` |
+| P21 | hidden or shown | `UiMsg::ReindexNow` | Tachyon opens the palette if needed and requests a manual indexing run. | `window/mod.rs`, `indexer.rs` |
+| P22 | hidden or shown | `UiMsg::CheckUpdates` | Tachyon opens the palette if needed, displays Settings, and requests an immediate update check. | `window/mod.rs` |
+| P23 | hidden or shown | `UiMsg::Quit` | Tachyon exits. | `window/mod.rs` |
 
 The palette clears `has_focused` each time it opens and sets it when the window
-first receives focus. Tachyon uses the flag to prevent focus-loss auto-hide
-while the palette waits for its first focus event at launch.
+first receives focus. The focus request settles once `pending_focus` is clear
+and more than 400 ms have passed since the request. With `hide_on_blur = false`
+(the default), the palette stays open when the user switches windows and remains
+available from the taskbar and with `Alt+Tab`.
 
 ### Input, selection, paging, history, scope
 
@@ -369,4 +376,21 @@ When `intercept_win_search` is `false` (default), no `WH_KEYBOARD_LL` hook is in
 
 If a second `tachyon.exe` launch carries `--in <DIR>` or `--uri <URI>` (parsed by `tachyon_core::search_uri::parse`), `single_instance` writes `tachyon-launch.json` inside `paths.home` before signaling `Local\TachyonPaletteShow`. The `tachyon-show-event` thread reads and deletes `tachyon-launch.json` on wake and forwards `scope` and `query` in `UiMsg::Show`.
 
+## 10. Windows tray icon
 
+At startup, `TrayIcon` creates a hidden window and calls `Shell_NotifyIconW`
+with `NIM_ADD` to register the icon. When Explorer broadcasts `TaskbarCreated`,
+Tachyon calls `NIM_ADD` again. On exit, Tachyon calls `NIM_DELETE` to remove the
+icon as it destroys the hidden window. See `crates/app/src/tray.rs`.
+
+## 11. IndexManager retries
+
+`IndexManager` starts in `Idle`. When Tachyon has no index, it starts the first
+attempt automatically and enters `Indexing`. When the worker finishes, the
+manager enters `Succeeded` or records the error and enters `Failed`.
+
+The backoff schedule contains 5 s, 15 s, and 45 s. On the first two failures,
+the manager sets a retry deadline and returns to `Indexing` when it expires.
+The manager stops after three attempts, before it reaches the 45 s delay. When
+no attempt is running, a manual request clears the retry deadline and starts
+immediately at attempt 1. See `crates/app/src/indexer.rs`.

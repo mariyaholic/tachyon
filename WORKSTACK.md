@@ -73,4 +73,13 @@
 - Verify: `cargo fmt --all --check` (pass), `cargo clippy --workspace --all-targets --offline -- -D warnings` (pass, 0 warnings), `cargo test --workspace --offline` (pass: 83+2+24+8+98+54 = 269 passed, 2 ignored nightly benchmarks); Windows runtime and `iscc` build run in GitHub Actions release workflow
 - Blockers: none
 
+### ux-tray-settings-search (open)
+- From→To: gemini.tower → orchestrator
+- Done: resolved all six v1.0.1 Windows UX friction points on branch `feat/ux-tray-settings-search` and bumped workspace/installer to `1.1.0`: enabled taskbar icon (`with_taskbar(true)` + `apply_window_icon`), added `hide_on_blur` (default `false`), header `Settings` / `Hide` / `×` (Quit) controls (`Ctrl+,`, `Esc`, `Ctrl+Q`), native Windows system tray icon (`Shell_NotifyIconW`, `TaskbarCreated` recovery, popup menu, clean `WM_CLOSE`/`NIM_DELETE` exit), built-in scrollable Settings panel with live theme/hotkey/autostart/integration/update persistence and failed-rebind rollback, `IndexManager` auto-start and 5 s / 15 s / 45 s backoff retry with manual `--rebuild` and service `CREATE_NO_WINDOW`, and separator/camelCase/acronym/typo/path-aware vague search fallback in `crates/core/src/{rank,query}.rs`; updated `installer/tachyon.iss` (per-user `tachyon-idx.exe` stop, `1.1.0`), `README.md`, `docs/settings.md`, and `docs/state-machines.md`; audited with Flash State-Machine Auditor and re-verified with `gpt-6.2-astra`
+- Next: review and merge PR into `main`, then tag `v1.1.0` to trigger `.github/workflows/release.yml`
+- Files: Cargo.toml, Cargo.lock, installer/tachyon.iss, crates/core/src/{config,query,rank}.rs, crates/idx/src/service.rs, crates/app/src/{indexer,lib,palette,tray}.rs, crates/app/src/window/{hotkey_thread,mod,ui}.rs, README.md, docs/{settings,state-machines}.md, WORKSTACK.md
+- Verify: `cargo fmt --all --check` (pass), `cargo clippy --workspace --all-targets --offline -- -D warnings` (pass, 0 warnings), `cargo test --workspace --offline` (pass: 91+2+24+8+102+54 = 281 passed, 2 ignored nightly benchmarks); Windows MSVC build runs in GitHub Actions CI
+- Blockers: none
+
+
 

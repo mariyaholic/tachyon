@@ -3,20 +3,22 @@
 use std::cell::Cell;
 
 use eframe::egui::{
-    self, text::LayoutJob, Align, Color32, FontData, FontDefinitions, FontFamily, FontId, Id, Key,
-    Modifiers, Sense, Stroke, TextFormat, Vec2,
+    self, text::LayoutJob, Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId,
+    Id, Key, Modifiers, Sense, Stroke, TextFormat, Vec2,
 };
 
 use tachyon_core::config::{ThemeFamily, ThemeSetting};
 use tachyon_core::query::QueryResultRow;
 use tachyon_core::query_lang;
-use tachyon_core::update::UpdateInstallPhase;
+use tachyon_core::update::{UpdateCheckMode, UpdateInstallPhase};
 
+use crate::indexer::IndexJobState;
 use crate::motion::Motion;
 use crate::palette::{Command, Key as PKey, Mods, PaletteController};
-use crate::scope;
 use crate::text::{ellipsize_middle, match_spans};
 use crate::theme::{self, Rgb};
+
+use super::UiMsg;
 
 const ROW_HEIGHT: f32 = 40.0;
 
@@ -30,39 +32,7 @@ const ARCHIVO: &[u8] = include_bytes!("../../assets/fonts/Archivo-Regular.ttf");
 /// Installs visuals and fonts: the embedded Archivo face first, then the installed Segoe UI and
 /// Meiryo (Japanese) as fallbacks for glyphs Archivo lacks.
 pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSetting) {
-    let t = theme::activate(family, setting, system_uses_light_theme());
-    let mut v = if t.light {
-        egui::Visuals::light()
-    } else {
-        egui::Visuals::dark()
-    };
-    v.panel_fill = c(theme::active().ground);
-    v.window_fill = c(theme::active().panel);
-    v.window_stroke = Stroke::new(1.0_f32, c(theme::active().line));
-    v.popup_shadow = egui::epaint::Shadow::NONE;
-    v.extreme_bg_color = c(theme::active().input);
-    v.faint_bg_color = c(theme::active().panel);
-    v.override_text_color = Some(c(theme::active().text));
-    v.hyperlink_color = c(theme::active().accent);
-    v.selection.bg_fill = c(theme::active().accent).gamma_multiply(0.35);
-    v.selection.stroke = Stroke::new(1.0_f32, c(theme::active().accent));
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, c(theme::active().line));
-    v.widgets.inactive.bg_fill = c(theme::active().panel_2);
-    v.widgets.hovered.bg_fill = c(theme::active().panel_2);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, c(theme::active().line_strong));
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, c(theme::active().accent));
-    v.error_fg_color = c(theme::active().lining);
-    // egui keeps a dark and a light style and, by default, follows the OS theme between them.
-    // Pin it to the face resolved above and style that face, or an OS in light mode swaps in
-    // egui's own unstyled light style (white input box, blue focus ring).
-    let face = if t.light {
-        egui::Theme::Light
-    } else {
-        egui::Theme::Dark
-    };
-    ctx.set_theme(face);
-    ctx.set_visuals_of(face, v);
-
+    apply_theme(ctx, family, setting);
     let mut fonts = FontDefinitions::default();
     for (name, file) in [
         ("segoe", r"C:\Windows\Fonts\segoeui.ttf"),
@@ -100,6 +70,46 @@ pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSet
         .or_default()
         .insert(0, "archivo".to_string());
     ctx.set_fonts(fonts);
+}
+
+pub fn apply_theme(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSetting) {
+    theme::activate(family, setting, system_uses_light_theme());
+    let t = theme::active();
+    let face = if t.light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    };
+    let mut v = match face {
+        egui::Theme::Light => egui::Visuals::light(),
+        egui::Theme::Dark => egui::Visuals::dark(),
+    };
+    v.panel_fill = c(t.ground);
+    v.window_fill = c(t.panel);
+    v.window_stroke = Stroke::new(1.0_f32, c(t.line));
+    v.popup_shadow = egui::epaint::Shadow::NONE;
+    v.extreme_bg_color = c(t.input);
+    v.faint_bg_color = c(t.panel);
+    v.override_text_color = Some(c(t.text));
+    v.hyperlink_color = c(t.accent);
+    v.selection.bg_fill = c(t.accent).gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0_f32, c(t.accent));
+    v.error_fg_color = c(t.lining);
+    for (widget, fill, line, text) in [
+        (&mut v.widgets.noninteractive, t.panel, t.line, t.muted),
+        (&mut v.widgets.inactive, t.panel_2, t.line, t.text),
+        (&mut v.widgets.hovered, t.panel_2, t.line_strong, t.text),
+        (&mut v.widgets.active, t.input, t.accent, t.text),
+        (&mut v.widgets.open, t.panel_2, t.accent, t.text),
+    ] {
+        widget.bg_fill = c(fill);
+        widget.weak_bg_fill = c(fill);
+        widget.bg_stroke = Stroke::new(1.0_f32, c(line));
+        widget.fg_stroke = Stroke::new(1.0_f32, c(text));
+    }
+    ctx.set_theme(face);
+    ctx.set_visuals_of(face, v);
+    ctx.request_repaint();
 }
 
 /// `AppsUseLightTheme` from the registry: `Some(true)` for light apps.
@@ -184,27 +194,33 @@ pub fn find_window() -> Option<isize> {
     (pid == std::process::id()).then_some(h as isize)
 }
 
-/// Shows the window and takes the foreground from the calling thread. The hotkey and
-/// second-launch threads call this themselves: the window starts hidden, and a hidden viewport
-/// may not run `update`, which is where the `UiMsg::Show` message is handled. Once the window is
-/// visible, `update` runs and applies the message (`on_show`, scope, focus request).
-///
-/// Windows-unverified: needs a run on Windows to confirm that a window created hidden shows and
-/// takes focus this way.
+/// Wakes a hidden viewport so the UI thread can handle the queued show request.
 pub fn show_now() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_RESTORE, SW_SHOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, ShowWindowAsync, SW_RESTORE, SW_SHOW,
+    };
     let Some(hwnd) = find_window() else { return };
-    place_window();
-    // The handle came from FindWindowW and passed the process ID check.
+    // SAFETY: the window handle passed the process ID check.
     unsafe {
         let command = if IsIconic(hwnd as _) != 0 {
             SW_RESTORE
         } else {
             SW_SHOW
         };
-        ShowWindow(hwnd as _, command);
+        ShowWindowAsync(hwnd as _, command);
     }
-    crate::focus::acquire_focus(&mut crate::focus::WinFocus, hwnd);
+}
+
+fn window_is_drawable(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    // SAFETY: both calls accept a window handle and return a flag.
+    unsafe { IsWindowVisible(hwnd as _) != 0 && IsIconic(hwnd as _) == 0 }
+}
+
+pub fn show_if_not_drawable() {
+    if find_window().is_some_and(|hwnd| !window_is_drawable(hwnd)) {
+        show_now();
+    }
 }
 
 /// Moves the window to the monitor under the cursor (F12), sized in that monitor's DPI scale.
@@ -256,7 +272,7 @@ pub fn place_window() {
 }
 
 fn consume(ctx: &egui::Context, ctl: &mut PaletteController) -> Command {
-    let table: [(Modifiers, Key, PKey, Mods); 15] = [
+    let table: [(Modifiers, Key, PKey, Mods); 14] = [
         (
             Modifiers::CTRL | Modifiers::SHIFT,
             Key::C,
@@ -273,7 +289,6 @@ fn consume(ctx: &egui::Context, ctl: &mut PaletteController) -> Command {
         (Modifiers::NONE, Key::ArrowDown, PKey::Down, Mods::NONE),
         (Modifiers::NONE, Key::PageUp, PKey::PageUp, Mods::NONE),
         (Modifiers::NONE, Key::PageDown, PKey::PageDown, Mods::NONE),
-        (Modifiers::NONE, Key::Escape, PKey::Escape, Mods::NONE),
         (Modifiers::NONE, Key::Backspace, PKey::Backspace, Mods::NONE),
         (Modifiers::NONE, Key::Tab, PKey::Down, Mods::NONE),
         (Modifiers::SHIFT, Key::Tab, PKey::Up, Mods::NONE),
@@ -307,8 +322,93 @@ pub fn reset_drag_started() {
     DRAG_STARTED.with(|d| d.set(false));
 }
 
+pub fn set_settings_open(ctl: &mut PaletteController, open: bool) {
+    if open && !ctl.state.settings_open {
+        ctl.state.hotkey_draft.clone_from(&ctl.config.config.hotkey);
+    }
+    ctl.state.settings_open = open;
+}
+
 pub fn draw(
     ctx: &egui::Context,
+    ctl: &mut PaletteController,
+    motion: &mut Motion,
+    requery: &mut bool,
+    hide: &mut bool,
+) -> Option<UiMsg> {
+    if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Q)) {
+        return Some(UiMsg::Quit);
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Comma)) {
+        let open = !ctl.state.settings_open;
+        set_settings_open(ctl, open);
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if ctl.state.settings_open {
+            set_settings_open(ctl, false);
+        } else {
+            *hide = true;
+            return None;
+        }
+    }
+
+    let frame = egui::Frame::new()
+        .fill(c(theme::active().ground))
+        .stroke(Stroke::new(1.0_f32, c(theme::active().line_strong)))
+        .inner_margin(12.0);
+    let action = egui::CentralPanel::default()
+        .frame(frame)
+        .show(ctx, |ui| {
+            if draw_header(ui, ctl, hide) {
+                return Some(UiMsg::Quit);
+            }
+            if let Some(notice) = &ctl.state.notice {
+                ui.colored_label(c(theme::active().lining), notice);
+            }
+            if ctl.state.settings_open {
+                draw_settings(ui, ctl)
+            } else {
+                draw_search(ui, ctl, motion, requery, hide);
+                None
+            }
+        })
+        .inner;
+    let now = std::time::Instant::now();
+    paint_entrance_edge(ctx, motion.entrance(now));
+    if motion.running(now) {
+        ctx.request_repaint();
+    }
+    action
+}
+
+fn draw_header(ui: &mut egui::Ui, ctl: &mut PaletteController, hide: &mut bool) -> bool {
+    let t = theme::active();
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Tachyon").strong().color(c(t.text)));
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            let quit = compact_button(ui, "×", t.text).on_hover_text("Quit Tachyon (Ctrl+Q)");
+            quit.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Quit Tachyon")
+            });
+            if compact_button(ui, "Hide", t.text).clicked() {
+                *hide = true;
+            }
+            if compact_button(ui, "Settings", t.text)
+                .on_hover_text("Toggle Settings (Ctrl+,)")
+                .clicked()
+            {
+                let open = !ctl.state.settings_open;
+                set_settings_open(ctl, open);
+            }
+            quit.clicked()
+        })
+        .inner
+    })
+    .inner
+}
+
+fn draw_search(
+    ui: &mut egui::Ui,
     ctl: &mut PaletteController,
     motion: &mut Motion,
     requery: &mut bool,
@@ -316,7 +416,7 @@ pub fn draw(
 ) {
     let now = std::time::Instant::now();
     let prev_selected = ctl.state.selected;
-    let cmd = consume(ctx, ctl);
+    let cmd = consume(ui.ctx(), ctl);
     let mut run_search = std::mem::take(requery);
     match cmd {
         Command::None => {}
@@ -341,141 +441,364 @@ pub fn draw(
         }
     }
 
-    let frame = egui::Frame::new()
-        .fill(c(theme::active().ground))
-        .stroke(Stroke::new(1.0_f32, c(theme::active().line_strong)))
-        .inner_margin(12.0);
-    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        if let Some(n) = ctl.state.notice.clone() {
-            ui.colored_label(c(theme::active().lining), n);
-        }
-        ui.horizontal(|ui| {
-            if let Some(s) = &ctl.state.scope {
-                ui.label(
-                    egui::RichText::new(format!("in {}", s.label))
-                        .color(c(theme::active().secondary))
-                        .background_color(c(theme::active().panel_2)),
-                );
-            }
-            let id = Id::new("search");
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut ctl.state.input)
-                    .id(id)
-                    .hint_text("Search")
-                    .desired_width(f32::INFINITY)
-                    .font(FontId::proportional(18.0)),
+    ui.horizontal(|ui| {
+        if let Some(s) = &ctl.state.scope {
+            ui.label(
+                egui::RichText::new(format!("in {}", s.label))
+                    .color(c(theme::active().secondary))
+                    .background_color(c(theme::active().panel_2)),
             );
-            resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Search")
-            });
-            ui.memory_mut(|m| m.request_focus(id));
-            if resp.changed() {
-                ctl.state.on_input_edited();
-                run_search = true;
+        }
+        let id = Id::new("search");
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut ctl.state.input)
+                .id(id)
+                .hint_text("Search")
+                .desired_width(f32::INFINITY)
+                .font(FontId::proportional(18.0)),
+        );
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Search"));
+        ui.memory_mut(|m| m.request_focus(id));
+        if resp.changed() {
+            ctl.state.on_input_edited();
+            run_search = true;
+        }
+    });
+    if run_search {
+        if let Err(e) = ctl.search() {
+            ctl.state.notice = Some(e.to_string());
+        }
+        // A new result list is a new page: the selection appears on it, it does not travel.
+        motion.snap(ctl.state.selected);
+    }
+    motion.select(ctl.state.selected, now);
+    draw_index_banner(ui, ctl, false);
+    if ctl.index_ready() && ctl.state.input.trim().is_empty() {
+        ui.label(
+            egui::RichText::new(
+                "Try report pdf · ext:png · in:downloads. Typos and acronyms work.",
+            )
+            .color(c(theme::active().muted))
+            .small(),
+        );
+    }
+    ui.add_space(6.0);
+
+    let footer_h = if ctl.state.available_update.is_some() {
+        46.0
+    } else {
+        22.0
+    };
+    let list_h = (ui.available_height() - footer_h).max(0.0);
+    let plan = query_lang::parse(&ctl.state.input);
+    let mut clicked: Option<(usize, bool)> = None;
+    egui::ScrollArea::vertical()
+        .max_height(list_h)
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            if let Some(t) = ctl.state.empty_text().filter(|_| ctl.index_ready()) {
+                ui.colored_label(c(theme::active().muted), t);
+            }
+            if !ctl.state.results.is_empty() {
+                let origin = ui.cursor().min;
+                let y = origin.y + motion.selection(now) * ROW_HEIGHT;
+                let row_rect = egui::Rect::from_min_size(
+                    egui::pos2(origin.x, y),
+                    Vec2::new(ui.available_width(), ROW_HEIGHT),
+                );
+                paint_selection(ui, row_rect, motion.entrance(now));
+            }
+            for (i, row) in ctl.state.results.iter().enumerate() {
+                let selected = i == ctl.state.selected;
+                let pinned = ctl.state.is_pinned(row);
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), ROW_HEIGHT),
+                    Sense::click_and_drag(),
+                );
+                paint_row(ui, rect, row, &plan, pinned);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!(
+                            "{}, {}",
+                            row.name,
+                            tachyon_core::access::parent_dir(&row.path)
+                        ),
+                    )
+                });
+                if selected && ctl.state.selected != prev_selected {
+                    resp.scroll_to_me(Some(Align::Center));
+                }
+                if resp.clicked() {
+                    clicked = Some((i, resp.double_clicked()));
+                }
+                if resp.double_clicked() {
+                    clicked = Some((i, true));
+                }
+                drag_out_if_needed(ui, &resp, row);
             }
         });
-        if run_search {
-            if let Err(e) = ctl.search() {
-                ctl.state.notice = Some(e.to_string());
-            }
-            // A new result list is a new page: the selection appears on it, it does not travel.
-            motion.snap(ctl.state.selected);
-        }
-        motion.select(ctl.state.selected, now);
-        ui.add_space(6.0);
-
-        let footer_h = if ctl.state.available_update.is_some() {
-            46.0
-        } else {
-            22.0
-        };
-        let list_h = (ui.available_height() - footer_h).max(60.0);
-        let plan = query_lang::parse(&ctl.state.input);
-        let mut clicked: Option<(usize, bool)> = None;
-        egui::ScrollArea::vertical()
-            .max_height(list_h)
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                if let Some(t) = ctl.state.empty_text() {
-                    ui.colored_label(c(theme::active().muted), t);
-                }
-                if !ctl.state.results.is_empty() {
-                    let origin = ui.cursor().min;
-                    let y = origin.y + motion.selection(now) * ROW_HEIGHT;
-                    let row_rect = egui::Rect::from_min_size(
-                        egui::pos2(origin.x, y),
-                        Vec2::new(ui.available_width(), ROW_HEIGHT),
-                    );
-                    paint_selection(ui, row_rect, motion.entrance(now));
-                }
-                for (i, row) in ctl.state.results.iter().enumerate() {
-                    let selected = i == ctl.state.selected;
-                    let pinned = ctl.state.is_pinned(row);
-                    let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), ROW_HEIGHT),
-                        Sense::click_and_drag(),
-                    );
-                    paint_row(ui, rect, row, &plan, pinned);
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            true,
-                            format!(
-                                "{}, {}",
-                                row.name,
-                                tachyon_core::access::parent_dir(&row.path)
-                            ),
-                        )
-                    });
-                    if selected && ctl.state.selected != prev_selected {
-                        resp.scroll_to_me(Some(Align::Center));
-                    }
-                    if resp.clicked() {
-                        clicked = Some((i, resp.double_clicked()));
-                    }
-                    if resp.double_clicked() {
-                        clicked = Some((i, true));
-                    }
-                    drag_out_if_needed(ui, &resp, row);
-                }
-            });
-        if let Some((i, open)) = clicked {
-            ctl.state.selected = i;
-            if open {
-                let mut runner = super::runner();
-                match ctl.perform(Command::Open, &mut runner) {
-                    Ok(()) => *hide = true,
-                    Err(e) => ctl.state.notice = Some(e.to_string()),
-                }
+    if let Some((i, open)) = clicked {
+        ctl.state.selected = i;
+        if open {
+            let mut runner = super::runner();
+            match ctl.perform(Command::Open, &mut runner) {
+                Ok(()) => *hide = true,
+                Err(e) => ctl.state.notice = Some(e.to_string()),
             }
         }
+    }
 
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(ctl.state.status_line())
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(ctl.state.status_line())
+                .color(c(theme::active().muted))
+                .small(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            let mut count = ctl.state.count_text();
+            if ctl.state.sizes_partial {
+                count.push_str(" (sizes still loading)");
+            }
+            let r = ui.label(
+                egui::RichText::new(count)
                     .color(c(theme::active().muted))
                     .small(),
             );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let mut count = ctl.state.count_text();
-                if ctl.state.sizes_partial {
-                    count.push_str(" (sizes still loading)");
-                }
-                let r = ui.label(
-                    egui::RichText::new(count)
-                        .color(c(theme::active().muted))
-                        .small(),
-                );
-                ctx.accesskit_node_builder(r.id, |b| b.set_live(egui::accesskit::Live::Polite));
-            });
+            ui.ctx()
+                .accesskit_node_builder(r.id, |b| b.set_live(egui::accesskit::Live::Polite));
         });
-        if ctl.state.available_update.is_some() {
-            ui.horizontal(|ui| draw_update_footer(ui, ctl));
-        }
     });
-    paint_entrance_edge(ctx, motion.entrance(now));
-    if motion.running(now) {
-        ctx.request_repaint();
+    if ctl.state.available_update.is_some() {
+        ui.horizontal(|ui| draw_update_footer(ui, ctl));
+    }
+}
+
+fn draw_settings(ui: &mut egui::Ui, ctl: &mut PaletteController) -> Option<UiMsg> {
+    let t = theme::active();
+    egui::ScrollArea::vertical()
+        .id_salt("settings")
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let mut action = None;
+            ui.heading("Appearance");
+            ui.horizontal(|ui| {
+                let mut family = ctl.config.config.theme_family;
+                ui.label("Theme family");
+                egui::ComboBox::from_id_salt("theme-family")
+                    .selected_text(family.name())
+                    .show_ui(ui, |ui| {
+                        for choice in ThemeFamily::ALL {
+                            ui.selectable_value(&mut family, choice, choice.name());
+                        }
+                    });
+                if family != ctl.config.config.theme_family {
+                    let result = ctl.set_theme_family(family);
+                    show_settings_error(ctl, result);
+                }
+            });
+            ui.horizontal(|ui| {
+                let mut setting = ctl.config.config.theme;
+                ui.label("Color mode");
+                for (choice, label) in [
+                    (ThemeSetting::System, "System"),
+                    (ThemeSetting::Dark, "Dark"),
+                    (ThemeSetting::Light, "Light"),
+                ] {
+                    ui.selectable_value(&mut setting, choice, label);
+                }
+                if setting != ctl.config.config.theme {
+                    let result = ctl.set_theme(setting);
+                    show_settings_error(ctl, result);
+                }
+            });
+
+            ui.separator();
+            ui.heading("Behavior");
+            setting_checkbox(
+                ui,
+                "Hide when clicking outside",
+                ctl.config.config.hide_on_blur,
+                ctl,
+                PaletteController::set_hide_on_blur,
+            );
+            setting_checkbox(
+                ui,
+                "Start hidden at sign-in",
+                ctl.config.config.autostart,
+                ctl,
+                PaletteController::set_autostart,
+            );
+            ui.horizontal(|ui| {
+                ui.label("Global hotkey");
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut ctl.state.hotkey_draft).desired_width(160.0),
+                );
+                field.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Global hotkey")
+                });
+                if compact_button(ui, "Apply", t.accent).clicked() {
+                    let raw = ctl.state.hotkey_draft.clone();
+                    match ctl.set_hotkey(&raw) {
+                        Ok(binding) => {
+                            ctl.state.notice = None;
+                            action = Some(UiMsg::Rebind(binding));
+                        }
+                        Err(error) => ctl.state.notice = Some(error.to_string()),
+                    }
+                }
+            });
+
+            ui.separator();
+            ui.heading("Updates");
+            ui.horizontal(|ui| {
+                let mut mode = ctl.config.config.update_check;
+                for (choice, label) in [
+                    (UpdateCheckMode::Daily, "Daily"),
+                    (UpdateCheckMode::Weekly, "Weekly"),
+                    (UpdateCheckMode::Off, "Off"),
+                ] {
+                    ui.selectable_value(&mut mode, choice, label);
+                }
+                if mode != ctl.config.config.update_check {
+                    let result = ctl.set_update_policy(mode);
+                    show_settings_error(ctl, result);
+                }
+                if ui
+                    .add_enabled_ui(!ctl.manual_update_pending(), |ui| {
+                        compact_button(ui, "Check now", t.accent)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    ctl.trigger_manual_update_check();
+                }
+            });
+            if ctl.state.available_update.is_some() {
+                ui.horizontal(|ui| draw_update_footer(ui, ctl));
+            }
+
+            ui.separator();
+            ui.heading("Windows integrations");
+            setting_checkbox(
+                ui,
+                "Folder right-click menu",
+                ctl.config.config.context_menu,
+                ctl,
+                PaletteController::set_context_menu,
+            );
+            setting_checkbox(
+                ui,
+                "Intercept Win+S / Win+F",
+                ctl.config.config.intercept_win_search,
+                ctl,
+                PaletteController::set_intercept_win_search,
+            );
+            setting_checkbox(
+                ui,
+                "Default Apps (search-ms:)",
+                ctl.config.config.default_app,
+                ctl,
+                PaletteController::set_default_app,
+            );
+
+            ui.separator();
+            ui.heading("Index");
+            draw_index_banner(ui, ctl, true);
+            ui.horizontal(|ui| {
+                if compact_button(ui, "Open config file", t.text).clicked() {
+                    let result = open_config_file(&ctl.paths.config);
+                    show_settings_error(ctl, result);
+                }
+                if compact_button(ui, "Quit Tachyon", t.text).clicked() {
+                    action = Some(UiMsg::Quit);
+                }
+                if compact_button(ui, "Back to search", t.text).clicked() {
+                    set_settings_open(ctl, false);
+                }
+            });
+            action
+        })
+        .inner
+}
+
+fn setting_checkbox(
+    ui: &mut egui::Ui,
+    label: &str,
+    mut value: bool,
+    ctl: &mut PaletteController,
+    set: fn(&mut PaletteController, bool) -> tachyon_core::exit::Result<()>,
+) {
+    if ui.checkbox(&mut value, label).changed() {
+        let result = set(ctl, value);
+        show_settings_error(ctl, result);
+    }
+}
+
+fn show_settings_error(ctl: &mut PaletteController, result: tachyon_core::exit::Result<()>) {
+    ctl.state.notice = result.err().map(|error| error.to_string());
+}
+
+fn open_config_file(path: &std::path::Path) -> tachyon_core::exit::Result<()> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|source| tachyon_core::exit::Error::Io {
+            context: "open settings file",
+            source,
+        })?;
+    std::process::Command::new("notepad.exe")
+        .arg(path)
+        .spawn()
+        .map_err(|source| tachyon_core::exit::Error::Io {
+            context: "launch Notepad",
+            source,
+        })?;
+    Ok(())
+}
+
+fn draw_index_banner(ui: &mut egui::Ui, ctl: &mut PaletteController, settings: bool) {
+    let t = theme::active();
+    match ctl.indexer.state() {
+        IndexJobState::Indexing { attempt, detail } => {
+            ui.colored_label(c(t.accent), format!("{detail}… (attempt {attempt})"));
+        }
+        IndexJobState::Failed {
+            message,
+            next_retry_at,
+            ..
+        } => {
+            ui.add(egui::Label::new(egui::RichText::new(&message).color(c(t.lining))).truncate())
+                .on_hover_text(message);
+            ui.horizontal(|ui| {
+                if compact_button(ui, "Retry indexing", t.accent).clicked() {
+                    ctl.start_indexing();
+                }
+                if let Some(deadline) = next_retry_at {
+                    let seconds = (deadline - chrono::Utc::now().timestamp()).max(0);
+                    ui.colored_label(c(t.muted), format!("Retry in {seconds}s"));
+                }
+            });
+        }
+        IndexJobState::Idle | IndexJobState::Succeeded { .. } => {
+            if settings || !ctl.index_ready() {
+                ui.horizontal(|ui| {
+                    if !ctl.index_ready() {
+                        ui.colored_label(c(t.muted), "No files indexed yet");
+                    }
+                    let label = if settings {
+                        "Re-index now"
+                    } else {
+                        "Index now"
+                    };
+                    if compact_button(ui, label, t.accent).clicked() {
+                        ctl.start_indexing();
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -506,7 +829,7 @@ fn draw_update_footer(ui: &mut egui::Ui, ctl: &mut PaletteController) {
     } else {
         "Retry".into()
     };
-    if update_button(ui, action, theme.accent).clicked() {
+    if compact_button(ui, action, theme.accent).clicked() {
         ctl.start_one_click_update();
         ui.ctx().request_repaint();
     }
@@ -514,7 +837,7 @@ fn draw_update_footer(ui: &mut egui::Ui, ctl: &mut PaletteController) {
         egui::RichText::new("Notes").small(),
         avail.release_url.as_str(),
     );
-    if update_button(ui, "x", theme.muted)
+    if compact_button(ui, "x", theme.muted)
         .on_hover_text("Dismiss update")
         .clicked()
     {
@@ -537,7 +860,7 @@ fn draw_update_footer(ui: &mut egui::Ui, ctl: &mut PaletteController) {
     }
 }
 
-fn update_button(ui: &mut egui::Ui, label: impl Into<String>, color: Rgb) -> egui::Response {
+fn compact_button(ui: &mut egui::Ui, label: impl Into<String>, color: Rgb) -> egui::Response {
     let theme = theme::active();
     ui.add(
         egui::Button::new(egui::RichText::new(label).color(c(color)))
@@ -669,7 +992,4 @@ fn paint_row(
     if pinned {
         put("pinned".to_string(), theme::active().accent);
     }
-    let _ = scope::EXPLORER_CLASS;
 }
-
-use egui::Align2;

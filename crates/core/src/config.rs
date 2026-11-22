@@ -3,11 +3,14 @@
 //! `docs/settings.md` documents every key. Unknown keys are collected in
 //! [`Config::unknown_keys`] and reported once on stderr. They never fail the load.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
-use toml::{Table, Value};
+use toml::{Spanned, Table, Value};
 
 use crate::exit::{Error, Result};
 use crate::update::UpdateCheckMode;
@@ -57,6 +60,7 @@ pub struct Config {
     pub excludes: Vec<String>,
     pub default_excludes: bool,
     pub show_hidden: bool,
+    pub hide_on_blur: bool,
     pub roots: Vec<String>,
     pub walk_removable: bool,
     pub follow_links: bool,
@@ -81,6 +85,7 @@ impl Default for Config {
             excludes: Vec::new(),
             default_excludes: true,
             show_hidden: false,
+            hide_on_blur: false,
             roots: Vec::new(),
             walk_removable: false,
             follow_links: false,
@@ -98,12 +103,13 @@ impl Default for Config {
     }
 }
 
-/// Every key `docs/settings.md` documents.
-pub const KNOWN_KEYS: [&str; 16] = [
+/// Every supported config key.
+pub const KNOWN_KEYS: [&str; 17] = [
     "hotkey",
     "excludes",
     "default_excludes",
     "show_hidden",
+    "hide_on_blur",
     "roots",
     "walk_removable",
     "follow_links",
@@ -139,6 +145,7 @@ impl Config {
                 "excludes" => cfg.excludes = want_strings(key, value)?,
                 "default_excludes" => cfg.default_excludes = want_bool(key, value)?,
                 "show_hidden" => cfg.show_hidden = want_bool(key, value)?,
+                "hide_on_blur" => cfg.hide_on_blur = want_bool(key, value)?,
                 "roots" => cfg.roots = want_strings(key, value)?,
                 "walk_removable" => cfg.walk_removable = want_bool(key, value)?,
                 "follow_links" => cfg.follow_links = want_bool(key, value)?,
@@ -278,35 +285,27 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Sets a top-level `key = literal` line in the config text, keeping every other line (and
-/// comment) as it is. `literal` is already TOML-encoded.
+/// Replaces a top-level value in the config text. `literal` is already TOML-encoded.
 pub fn set_key_in_text(text: &str, key: &str, literal: &str) -> String {
-    let new_line = format!("{key} = {literal}");
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let mut first_table = lines.len();
-    for (i, line) in lines.iter().enumerate() {
-        if line.trim_start().starts_with('[') {
-            first_table = i;
-            break;
-        }
+    let Ok(values) = toml::from_str::<BTreeMap<String, Spanned<Value>>>(text) else {
+        return text.to_owned();
+    };
+    if let Some(value) = values.get(key) {
+        let mut updated = text.to_owned();
+        updated.replace_range(value.span(), literal);
+        return updated;
     }
-    for line in lines.iter_mut().take(first_table) {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix(key) {
-            if rest.trim_start().starts_with('=') {
-                *line = new_line;
-                return join_lines(&lines);
-            }
-        }
-    }
-    lines.insert(first_table, new_line);
-    join_lines(&lines)
-}
-
-fn join_lines(lines: &[String]) -> String {
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
+    let key = if !key.is_empty()
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+    {
+        key.to_owned()
+    } else {
+        Value::String(key.to_owned()).to_string()
+    };
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    format!("{key} = {literal}{newline}{text}")
 }
 
 fn write_toml_key(path: &Path, key: &str, literal: &str) -> Result<()> {
@@ -323,10 +322,41 @@ fn write_toml_key(path: &Path, key: &str, literal: &str) -> Result<()> {
     let existing = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let updated = set_key_in_text(existing, key, literal);
     Config::parse(&updated)?;
-    std::fs::write(path, updated).map_err(|source| Error::Io {
+    replace_config(path, &updated).map_err(|source| Error::Io {
         context: "write config file",
         source,
     })
+}
+
+fn replace_config(path: &Path, text: &str) -> io::Result<()> {
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+    let (path, permissions) = match fs::metadata(path) {
+        Ok(metadata) => (fs::canonicalize(path)?, Some(metadata.permissions())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (path.to_owned(), None),
+        Err(error) => return Err(error),
+    };
+    let (temp, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".tachyon-config-{}-{id}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Writes `key = "value"` into the config file at `path`, creating it when missing.
@@ -351,6 +381,7 @@ mod tests {
         assert_eq!(cfg, Config::default());
         assert!(cfg.default_excludes);
         assert!(!cfg.show_hidden);
+        assert!(!cfg.hide_on_blur);
     }
 
     #[test]
@@ -361,6 +392,7 @@ mod tests {
             excludes = ["*.tmp", 'C:\x']
             default_excludes = false
             show_hidden = true
+            hide_on_blur = true
             roots = ["D:\\data"]
             walk_removable = true
             follow_links = true
@@ -376,6 +408,8 @@ mod tests {
         assert_eq!(cfg.excludes, vec!["*.tmp".to_string(), r"C:\x".to_string()]);
         assert!(!cfg.default_excludes && cfg.show_hidden && cfg.walk_removable);
         assert!(cfg.follow_links && cfg.autostart);
+        assert!(cfg.hide_on_blur);
+        assert!(!Config::parse("hide_on_blur = false").unwrap().hide_on_blur);
         assert_eq!(cfg.update_check, UpdateCheckMode::Weekly);
         assert_eq!(cfg.roots, vec![r"D:\data".to_string()]);
         assert_eq!((cfg.busy_timeout_ms, cfg.max_results), (500, 20));
@@ -404,6 +438,7 @@ mod tests {
         for bad in [
             "hotkey = 3",
             "show_hidden = \"yes\"",
+            "hide_on_blur = \"yes\"",
             "busy_timeout_ms = -1",
             "excludes = \"x\"",
             "theme = \"neon\"",
@@ -421,7 +456,7 @@ mod tests {
         let out = set_key_in_text(text, "hotkey", "\"Ctrl+Space\"");
         assert_eq!(
             out,
-            "# my settings\nhotkey = \"Ctrl+Space\"\nshow_hidden = true\n"
+            "# my settings\nhotkey = \"Ctrl+Space\" # old\nshow_hidden = true\n"
         );
         let out = set_key_in_text("[x]\na = 1\n", "hotkey", "\"F1\"");
         assert_eq!(out, "hotkey = \"F1\"\n[x]\na = 1\n");
@@ -435,6 +470,16 @@ mod tests {
         let path = dir.join("tachyon.toml");
         write_string_key(&path, "hotkey", "Ctrl+Alt+K").unwrap();
         assert_eq!(Config::load(&path).unwrap().hotkey, "Ctrl+Alt+K");
+        let raw = "# My settings\r\n'hotkey' = 'F1' # my shortcut\r\nhide_on_blur = true\r\n[other]\r\nhotkey = 'F2'\r\n";
+        fs::write(&path, raw).unwrap();
+        let value = "C:\\Démo\\\"A\" # a value\nsecond\tline";
+        write_string_key(&path, "hotkey", value).unwrap();
+        let updated = fs::read_to_string(&path).unwrap();
+        let serialized = Value::String(value.to_owned()).to_string();
+        assert_eq!(updated, raw.replace("'F1'", &serialized));
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.hotkey, value);
+        assert!(cfg.hide_on_blur);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

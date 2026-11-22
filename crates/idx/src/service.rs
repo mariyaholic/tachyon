@@ -230,7 +230,11 @@ impl ServiceManager for WindowsScmManager {
 
 #[cfg(windows)]
 fn run_sc(args: &[&str]) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
     let out = std::process::Command::new("sc.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(args)
         .output()
         .map_err(|source| Error::Io {

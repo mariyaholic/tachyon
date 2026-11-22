@@ -9,16 +9,19 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use eframe::egui;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, SetEvent, WaitForSingleObject,
     EVENT_MODIFY_STATE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_APP,
-    WM_HOTKEY,
+    DispatchMessageW, GetForegroundWindow, GetMessageW, PeekMessageW, PostMessageW,
+    PostThreadMessageW, TranslateMessage, MSG, PM_NOREMOVE, WM_APP, WM_CLOSE, WM_HOTKEY, WM_QUIT,
 };
 
 use tachyon_core::exit::{Error, Result};
@@ -26,14 +29,15 @@ use tachyon_core::exit::{Error, Result};
 use crate::hotkey::{conflict_notice, HotkeyBinding};
 use crate::integration::win_hook::WinSearchHook;
 use crate::integration::{take_launch_handoff, write_launch_handoff, LaunchHandoff};
-use crate::tray::{HotkeyRegistrar, WindowsHotkeyRegistrar};
+use crate::tray::{HotkeyRegistrar, TrayCommand, TrayIcon, WindowsHotkeyRegistrar};
 
-use super::UiMsg;
+use super::{HotkeyRebind, UiMsg};
 
 const MUTEX_NAME: &str = "Local\\TachyonPaletteInstance";
 const EVENT_NAME: &str = "Local\\TachyonPaletteShow";
 const WM_REBIND: u32 = WM_APP + 1;
 const WM_WIN_SEARCH: u32 = WM_APP + 2;
+const WM_TRAY_COMMAND: u32 = WM_APP + 3;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -139,9 +143,12 @@ pub fn wake(thread_id: u32) {
     }
 }
 
-fn foreground_explorer_folder() -> Option<String> {
-    // SAFETY: no arguments.
-    let fg = unsafe { GetForegroundWindow() };
+pub fn shutdown(thread_id: u32) {
+    // SAFETY: this message carries no pointers.
+    unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) };
+}
+
+fn explorer_folder(fg: HWND) -> Option<String> {
     if fg.is_null() {
         return None;
     }
@@ -152,19 +159,39 @@ fn foreground_explorer_folder() -> Option<String> {
     crate::shell::explorer_folder_for(fg as isize)
 }
 
-/// Spawns the hotkey thread and the second-launch listener. Returns the hotkey thread id.
-pub fn spawn(
+pub struct HotkeyThread {
+    pub id: u32,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl HotkeyThread {
+    pub fn stop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            shutdown(self.id);
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for HotkeyThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Spawns the hotkey and tray message loop and the second-launch listener.
+pub(super) fn spawn(
     home: PathBuf,
     show_event: Option<ShowEvent>,
     binding: HotkeyBinding,
     intercept_win_search: Arc<AtomicBool>,
     tx: Sender<UiMsg>,
-    rebind: Arc<Mutex<Option<HotkeyBinding>>>,
+    rebind: Arc<Mutex<Option<HotkeyRebind>>>,
     ctx: egui::Context,
-) -> u32 {
+) -> HotkeyThread {
     let (id_tx, id_rx) = std::sync::mpsc::channel();
     let (tx2, ctx2) = (tx.clone(), ctx.clone());
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("tachyon-hotkey".into())
         .spawn(move || {
             crate::shell::init_com();
@@ -176,48 +203,100 @@ pub fn spawn(
                 GetCurrentThreadId()
             };
             let _ = id_tx.send(id);
+            let (tray_tx, tray_rx) = std::sync::mpsc::channel();
+            let tray = TrayIcon::new(tray_tx, move || {
+                // SAFETY: this message wakes the loop with no pointer arguments.
+                unsafe { PostThreadMessageW(id, WM_TRAY_COMMAND, 0, 0) };
+            })
+            .map_err(|error| eprintln!("tachyon: failed to create tray icon: {error}"));
             let mut reg = WindowsHotkeyRegistrar;
             let mut current = binding;
-            let notify = |res: Result<()>, b: &HotkeyBinding| {
-                if let Err(e) = res {
-                    let text = conflict_notice(&b.label, &owner_hint(&e));
-                    eprintln!("tachyon: {e}");
-                    let _ = tx2.send(UiMsg::HotkeyConflict(text));
-                    super::ui::show_now();
-                    ctx2.request_repaint();
+            let notify = |err: Error, binding: &HotkeyBinding, rollback| {
+                // Windows does not report which application holds the shortcut.
+                let message = conflict_notice(&binding.label, "another application");
+                eprintln!("tachyon: {err}");
+                let _ = tx2.send(UiMsg::HotkeyConflict { message, rollback });
+                super::ui::show_now();
+                ctx2.request_repaint();
+            };
+            let mut registered = match reg.register(&current) {
+                Ok(()) => true,
+                Err(err) => {
+                    notify(err, &current, None);
+                    false
                 }
             };
-            notify(reg.register(&current), &current);
             let mut win_hook =
                 sync_win_hook(None, intercept_win_search.load(Ordering::Acquire), id);
             // SAFETY: standard message loop on this thread.
             unsafe {
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                    if msg.message == WM_HOTKEY || msg.message == WM_WIN_SEARCH {
-                        let scope = foreground_explorer_folder();
+                    let thread_message = msg.hwnd.is_null();
+                    if thread_message && matches!(msg.message, WM_HOTKEY | WM_WIN_SEARCH) {
+                        let scope = explorer_folder(GetForegroundWindow());
                         // Queue the message first, then show the window itself: a hidden
                         // viewport may never run `update` to pick the message up.
                         let _ = tx2.send(UiMsg::Show { scope, query: None });
                         super::ui::show_now();
                         ctx2.request_repaint();
-                    } else if msg.message == WM_REBIND {
+                    } else if thread_message && msg.message == WM_REBIND {
                         let next = rebind.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        if let Some(next) = next {
-                            notify(
-                                crate::tray::rebind_hotkey(&mut reg, &mut current, &next),
-                                &next,
-                            );
+                        if let Some(HotkeyRebind {
+                            generation,
+                            binding,
+                        }) = next
+                        {
+                            let result = if registered {
+                                crate::tray::rebind_hotkey(&mut reg, &mut current, &binding)
+                            } else {
+                                reg.register(&binding).map(|()| {
+                                    current = binding.clone();
+                                    registered = true;
+                                })
+                            };
+                            if let Err(err) = result {
+                                notify(err, &binding, Some((generation, current.label.clone())));
+                            }
                         }
                         win_hook = sync_win_hook(
                             win_hook,
                             intercept_win_search.load(Ordering::Acquire),
                             id,
                         );
+                    } else {
+                        let foreground = GetForegroundWindow();
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                        while let Ok(command) = tray_rx.try_recv() {
+                            let message = match command {
+                                TrayCommand::ShowOrToggle => {
+                                    UiMsg::Toggle(explorer_folder(foreground))
+                                }
+                                TrayCommand::OpenSettings => UiMsg::OpenSettings,
+                                TrayCommand::ReindexNow => UiMsg::ReindexNow,
+                                TrayCommand::CheckUpdates => UiMsg::CheckUpdates,
+                                TrayCommand::Quit => UiMsg::Quit,
+                            };
+                            if tx2.send(message).is_err() {
+                                break;
+                            }
+                            if command == TrayCommand::Quit {
+                                // Wake the native event loop even when the palette is hidden.
+                                if let Some(hwnd) = super::ui::find_window() {
+                                    PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+                                }
+                            } else {
+                                super::ui::show_if_not_drawable();
+                            }
+                            ctx2.request_repaint();
+                        }
                     }
                 }
             }
+            drop(tray);
             drop(win_hook);
+            reg.unregister(current.id);
         })
         .expect("spawn hotkey thread");
 
@@ -244,7 +323,10 @@ pub fn spawn(
         })
         .expect("spawn show-event thread");
 
-    id_rx.recv().unwrap_or(0)
+    HotkeyThread {
+        id: id_rx.recv().unwrap_or(0),
+        worker: Some(worker),
+    }
 }
 
 fn sync_win_hook(
@@ -267,9 +349,4 @@ fn sync_win_hook(
         }
         (None, false) => None,
     }
-}
-
-/// Windows does not report who holds a hotkey, so the notice says another application does.
-fn owner_hint(_e: &Error) -> String {
-    "another application".to_string()
 }
