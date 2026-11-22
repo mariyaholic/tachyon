@@ -380,7 +380,8 @@ fn outer_filters(
         }
     }
     if let Some(r) = root {
-        if !path_key.replace('/', "\\").starts_with(r) {
+        let norm = path_key.replace('/', "\\");
+        if norm != r && !norm.starts_with(&format!("{r}\\")) {
             return false;
         }
     }
@@ -1343,6 +1344,81 @@ mod tests {
         let r = query_index(&c, "   ", &QueryFilter::default()).unwrap();
         assert!(r.results.is_empty() && !r.more);
         assert_eq!(r.total_hint, Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_filter_respects_path_boundary() {
+        let (dir, conn) = db("root_boundary");
+        let vol = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        put(
+            &conn,
+            vol,
+            6,
+            &Seed {
+                parent: 5,
+                kind: "dir",
+                size: None,
+                ..file("Users")
+            },
+            r"C:\Users",
+        );
+        put(
+            &conn,
+            vol,
+            7,
+            &Seed {
+                parent: 6,
+                kind: "dir",
+                size: None,
+                ..file("ma")
+            },
+            r"C:\Users\ma",
+        );
+        put(
+            &conn,
+            vol,
+            8,
+            &Seed {
+                parent: 6,
+                kind: "dir",
+                size: None,
+                ..file("maria")
+            },
+            r"C:\Users\maria",
+        );
+        put(
+            &conn,
+            vol,
+            20,
+            &Seed {
+                parent: 7,
+                ..file("notes.txt")
+            },
+            r"C:\Users\ma\notes.txt",
+        );
+        put(
+            &conn,
+            vol,
+            21,
+            &Seed {
+                parent: 8,
+                ..file("notes.txt")
+            },
+            r"C:\Users\maria\notes.txt",
+        );
+        let c = ro(&dir);
+        let f = QueryFilter {
+            root: Some(r"C:\Users\ma".to_string()),
+            ..Default::default()
+        };
+        let r = query_index(&c, "notes", &f).unwrap();
+        assert_eq!(r.results.len(), 1);
+        assert_eq!(r.results[0].path, r"C:\Users\ma\notes.txt");
+
+        let exact = query_index(&c, "ma", &f).unwrap();
+        assert_eq!(exact.results.len(), 1);
+        assert_eq!(exact.results[0].path, r"C:\Users\ma");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

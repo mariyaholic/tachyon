@@ -4,6 +4,7 @@ pub mod actions;
 pub mod autostart;
 pub mod focus;
 pub mod hotkey;
+pub mod integration;
 pub mod motion;
 pub mod palette;
 pub mod placement;
@@ -13,6 +14,7 @@ pub mod shell;
 pub mod text;
 pub mod theme;
 pub mod tray;
+pub mod update_check;
 #[cfg(windows)]
 pub mod window;
 
@@ -46,6 +48,12 @@ pub struct Cli {
     /// Start the palette hidden (used by the autostart entry)
     #[arg(long)]
     pub background: bool,
+    /// Open the palette scoped to a folder (used by the Explorer context menu)
+    #[arg(long = "in", value_name = "DIR")]
+    pub scope_dir: Option<String>,
+    /// Open the palette from a search-ms: or tachyon: URI
+    #[arg(long, value_name = "URI")]
+    pub uri: Option<String>,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -151,6 +159,28 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Check for a newer release or configure weekly update checks
+    Update {
+        /// Run a single HEAD check against GitHub Releases (default)
+        #[arg(long)]
+        check: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Dismiss the currently known newer version notice
+        #[arg(long)]
+        dismiss: bool,
+        /// Set automatic check policy in tachyon.toml (off|weekly)
+        #[arg(long, value_name = "POLICY")]
+        set_policy: Option<String>,
+    },
+    /// Manage Windows shell and keyboard integrations
+    Integration {
+        /// Integration target: context-menu, default-app, or win-search
+        target: String,
+        /// Action: enable, disable, or status
+        action: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +248,23 @@ fn dispatch(cli: Cli) -> Result<Exit> {
     let env = PathEnvironment::capture();
     let paths = Paths::resolve(&env)?;
     paths.ensure_dirs()?;
+    if let Some(Command::Integration { target, action }) = &cli.command {
+        let t = integration::IntegrationTarget::parse(target).ok_or_else(|| {
+            Error::Cli(format!(
+                "unknown integration target '{target}' (context-menu, default-app, or win-search)"
+            ))
+        })?;
+        let a = integration::IntegrationAction::parse(action).ok_or_else(|| {
+            Error::Cli(format!(
+                "unknown integration action '{action}' (enable, disable, or status)"
+            ))
+        })?;
+        if a == integration::IntegrationAction::Disable {
+            let msg = integration::run_command(&paths.config, &Config::default(), t, a)?;
+            println!("{msg}");
+            return Ok(Exit::Ok);
+        }
+    }
     let cfg = Config::load(&paths.config)?;
     cfg.report_unknown(&mut std::collections::BTreeSet::new());
 
@@ -229,7 +276,8 @@ fn dispatch(cli: Cli) -> Result<Exit> {
     }
 
     let Some(cmd) = cli.command else {
-        return run_palette(&paths, &cfg, cli.background);
+        let handoff = build_launch_handoff(cli.scope_dir, cli.uri.as_deref())?;
+        return run_palette(&paths, &cfg, cli.background, handoff);
     };
 
     match cmd {
@@ -494,23 +542,92 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                     "unknown autostart action '{action}' (enable, disable or status)"
                 ))
             })?;
-            println!("{}", autostart::run_platform(act)?);
+            let msg = autostart::run_platform(act)?;
+            match act {
+                autostart::AutostartAction::Enable => {
+                    tachyon_core::config::write_bool_key(&paths.config, "autostart", true)?;
+                }
+                autostart::AutostartAction::Disable => {
+                    tachyon_core::config::write_bool_key(&paths.config, "autostart", false)?;
+                }
+                autostart::AutostartAction::Status => {}
+            }
+            println!("{msg}");
             Ok(Exit::Ok)
         }
         Command::Probe { json } => run_probe(&paths, &cfg, json || true),
+        Command::Update {
+            check,
+            json,
+            dismiss,
+            set_policy,
+        } => run_update(&paths, &cfg, check, json, dismiss, set_policy),
+        Command::Integration { target, action } => {
+            let t = integration::IntegrationTarget::parse(&target).ok_or_else(|| {
+                Error::Cli(format!(
+                    "unknown integration target '{target}' (context-menu, default-app, or win-search)"
+                ))
+            })?;
+            let a = integration::IntegrationAction::parse(&action).ok_or_else(|| {
+                Error::Cli(format!(
+                    "unknown integration action '{action}' (enable, disable, or status)"
+                ))
+            })?;
+            let msg = integration::run_command(&paths.config, &cfg, t, a)?;
+            println!("{msg}");
+            Ok(Exit::Ok)
+        }
     }
 }
 
+fn build_launch_handoff(
+    scope_dir: Option<String>,
+    uri: Option<&str>,
+) -> Result<integration::LaunchHandoff> {
+    let mut handoff = integration::LaunchHandoff::default();
+    if let Some(raw_uri) = uri {
+        let parsed = tachyon_core::search_uri::parse(raw_uri)
+            .ok_or_else(|| Error::Cli(format!("invalid search URI: {raw_uri}")))?;
+        handoff.scope = parsed.scope;
+        handoff.query = parsed.query;
+    }
+    if let Some(dir) = scope_dir {
+        let trimmed = dir.trim().trim_end_matches('"');
+        if !trimmed.is_empty() {
+            handoff.scope = Some(trimmed.to_string());
+        }
+    }
+    if let Some(scope) = handoff.scope.as_mut() {
+        let cleaned = scope.trim().trim_end_matches('"').to_string();
+        if cleaned.is_empty() {
+            handoff.scope = None;
+        } else {
+            *scope = cleaned;
+        }
+    }
+    Ok(handoff)
+}
+
 #[cfg(windows)]
-fn run_palette(paths: &Paths, _cfg: &Config, background: bool) -> Result<Exit> {
+fn run_palette(
+    paths: &Paths,
+    _cfg: &Config,
+    background: bool,
+    handoff: integration::LaunchHandoff,
+) -> Result<Exit> {
     let cache = tachyon_core::config::ConfigCache::load(&paths.config)?;
-    window::run(paths.clone(), cache, background)?;
+    window::run(paths.clone(), cache, background, handoff)?;
     Ok(Exit::Ok)
 }
 
 /// The palette window is Windows only (baseline D3); the CLI verbs work everywhere.
 #[cfg(not(windows))]
-fn run_palette(_paths: &Paths, _cfg: &Config, _background: bool) -> Result<Exit> {
+fn run_palette(
+    _paths: &Paths,
+    _cfg: &Config,
+    _background: bool,
+    _handoff: integration::LaunchHandoff,
+) -> Result<Exit> {
     Err(Error::Unsupported(
         "the palette window requires Windows; use `tachyon query` here".to_string(),
     ))
@@ -635,6 +752,133 @@ fn run_probe(paths: &Paths, cfg: &Config, json: bool) -> Result<Exit> {
     Ok(exit)
 }
 
+fn run_update(
+    paths: &Paths,
+    cfg: &Config,
+    check: bool,
+    json: bool,
+    dismiss: bool,
+    set_policy: Option<String>,
+) -> Result<Exit> {
+    let mut effective_policy = cfg.update_check;
+    if let Some(raw_policy) = set_policy {
+        let mode = tachyon_core::update::UpdateCheckMode::parse(&raw_policy).ok_or_else(|| {
+            Error::Cli(format!(
+                "unknown update policy '{raw_policy}' (off or weekly)"
+            ))
+        })?;
+        tachyon_core::config::write_string_key(&paths.config, "update_check", mode.as_str())?;
+        effective_policy = mode;
+        if !check && !dismiss {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "policy": mode.as_str(),
+                        "config": paths.config.display().to_string(),
+                    })
+                );
+            } else {
+                println!(
+                    "update_check set to {} in {}",
+                    mode.as_str(),
+                    paths.config.display()
+                );
+            }
+            return Ok(Exit::Ok);
+        }
+        if !json {
+            println!(
+                "update_check set to {} in {}",
+                mode.as_str(),
+                paths.config.display()
+            );
+        }
+    }
+
+    let mut check_outcome = None;
+    if check || !dismiss {
+        let outcome = update_check::run_manual_check(&paths.ui_db)?;
+        if !dismiss {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "current": outcome.current.to_string(),
+                        "latest": outcome.latest.to_string(),
+                        "update_available": outcome.available.is_some(),
+                        "release_url": outcome.release_url,
+                        "policy": effective_policy.as_str(),
+                    }))
+                    .unwrap_or_default()
+                );
+            } else if let Some(avail) = outcome.available {
+                println!(
+                    "update available: v{} (current v{}) - {}",
+                    avail.version, outcome.current, avail.release_url
+                );
+            } else if outcome.latest > outcome.current {
+                println!(
+                    "v{} is available (current v{}, dismissed) - {}",
+                    outcome.latest, outcome.current, outcome.release_url
+                );
+            } else {
+                println!("tachyon v{} is up to date", outcome.current);
+            }
+            return Ok(Exit::Ok);
+        }
+        check_outcome = Some(outcome);
+    }
+
+    if dismiss {
+        let ledger = tachyon_core::ui_db::UiLedger::open(&paths.ui_db)?;
+        let st = ledger.read_update_state()?;
+        let current = tachyon_core::update::current_version();
+        let dismissed = match tachyon_core::update::available_update(current, &st) {
+            Some(avail) => {
+                let ver = avail.version.to_string();
+                ledger.dismiss_update_version(&ver)?;
+                Some(ver)
+            }
+            None => None,
+        };
+        if json {
+            let mut payload = serde_json::json!({
+                "dismissed": dismissed,
+                "policy": effective_policy.as_str(),
+            });
+            if let Some(outcome) = check_outcome {
+                payload["current"] = serde_json::json!(outcome.current.to_string());
+                payload["latest"] = serde_json::json!(outcome.latest.to_string());
+                payload["update_available"] = serde_json::json!(false);
+                payload["release_url"] = serde_json::json!(outcome.release_url);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+        } else {
+            if let Some(outcome) = check_outcome {
+                if outcome.latest > outcome.current {
+                    println!(
+                        "latest release: v{} (current v{}) - {}",
+                        outcome.latest, outcome.current, outcome.release_url
+                    );
+                } else {
+                    println!("tachyon v{} is up to date", outcome.current);
+                }
+            }
+            if let Some(ver) = dismissed {
+                println!("dismissed update notice for v{ver}");
+            } else {
+                println!("no pending update notice to dismiss");
+            }
+        }
+    }
+
+    Ok(Exit::Ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +894,36 @@ mod tests {
     fn sort_names_parse() {
         assert_eq!(parse_sort("SIZE").unwrap(), SortKey::Size);
         assert!(parse_sort("x").is_err());
+    }
+
+    #[test]
+    fn build_launch_handoff_parses_uri_and_overrides_scope_with_in() {
+        let h = build_launch_handoff(
+            None,
+            Some("search-ms:crumb=System.Generic.String%3Anotes&crumb=location:C%3A%5CDocs"),
+        )
+        .unwrap();
+        assert_eq!(h.query.as_deref(), Some("notes"));
+        assert_eq!(h.scope.as_deref(), Some(r"C:\Docs"));
+
+        let overridden = build_launch_handoff(
+            Some(r"D:\Work".to_string()),
+            Some("tachyon://search?q=readme&in=C%3A%5CDocs"),
+        )
+        .unwrap();
+        assert_eq!(overridden.query.as_deref(), Some("readme"));
+        assert_eq!(overridden.scope.as_deref(), Some(r"D:\Work"));
+
+        let err = build_launch_handoff(None, Some("https://example.com")).unwrap_err();
+        assert_eq!(err.exit(), Exit::Cli);
+    }
+
+    #[test]
+    fn build_launch_handoff_strips_stray_trailing_quote_on_drive_root() {
+        let h = build_launch_handoff(Some("C:\"".to_string()), None).unwrap();
+        assert_eq!(h.scope.as_deref(), Some("C:"));
+
+        let h2 = build_launch_handoff(Some("D:\\Work\"".to_string()), None).unwrap();
+        assert_eq!(h2.scope.as_deref(), Some(r"D:\Work"));
     }
 }

@@ -287,3 +287,50 @@ Flags (`query.rs:174-176,250-256`):
 | G-Q4 | The progress budget also covers path resolution inside `collect_rows`, so a slow path lookup can end a scan early. | harmless: the stop is reported through `stopped` and `more` |
 | G-Q5 | The wall-clock budget makes the cut-off depend on machine load: a query preempted for more than 15 ms during a scan reports `more` with fewer rows. | harmless: the flags say so and the next keystroke or page re-runs the query |
 | G-Q6 | Offline volumes (`volume.<id>.offline = 1`) marked `query.stale`, `index_mark`, and `probe` health stale. | fixed: excluded offline volumes from `query_with`, `index_mark`, and `read_ledger_health` |
+
+## 8. Update check
+
+### Stored state
+
+| Place | Fields |
+|---|---|
+| `tachyon-ui.sqlite` `ui_update_state` | `last_checked_at`, `latest_version`, `release_url`, `dismissed_version`, `backoff_until` |
+| `tachyon.toml` | `update_check` (`Off` or `Weekly`) |
+
+### Transition and evaluation rules
+
+- **`should_auto_check`**:
+  - Config `update_check == Off` -> `false`
+  - `now < backoff_until` -> `false`
+  - `last_checked_at == None` -> `true`
+  - `now - last_checked_at >= 604800` (7 days) -> `true`
+  - Otherwise -> `false`
+- **`available_update`**:
+  - Evaluates true when `latest > current`, `dismissed_version != latest`, and `release_url` prefix is validated against `https://github.com/mariyaholic/tachyon/releases/tag/`.
+
+### Concurrency and resource guarantees
+
+- `CHECK_IN_FLIGHT` `AtomicBool` with an RAII drop guard ensuring the flag resets on exit.
+- A single short-lived thread spawned only on `PaletteApp::show` when `should_auto_check` is true.
+- 3-second WinHTTP timeouts, `WINHTTP_DISABLE_REDIRECTS`, zero-byte body transferred on `HEAD`, and a 24-hour backoff stored on network error.
+
+## 9. Optional Windows integrations
+
+### `WinSearchFilter` (`crates/app/src/integration/win_hook.rs`)
+
+When `intercept_win_search` is `false` (default), no `WH_KEYBOARD_LL` hook is installed. When `true`, `hotkey_thread` installs `WinSearchHook` on its message loop and attaches or detaches it on `WM_REBIND` when config reloads.
+
+| Event | Condition | Action |
+|---|---|---|
+| Injected key (`LLKHF_INJECTED`) | any | `PassThrough` |
+| `VK_LWIN` / `VK_RWIN` / Ctrl / Alt / Shift | any | update held-key flag, `PassThrough` |
+| `VK_S` or `VK_F` key-down | Win held and Ctrl, Alt, Shift all up | mark key swallowed, `SwallowAndTrigger` (posts `WM_WIN_SEARCH` and injects `VK_NONAME` key-up) |
+| `VK_S` or `VK_F` key-down | Win up or any other modifier held (`Win+Shift+S`, `Ctrl+Win+F`) | `PassThrough` |
+| `VK_S` or `VK_F` key-up | matching key was marked swallowed | clear swallowed flag, `Swallow` |
+| `reset()` | called when state must clear | zero all held and swallowed flags |
+
+### Launch handoff (`--in` and `--uri`)
+
+If a second `tachyon.exe` launch carries `--in <DIR>` or `--uri <URI>` (parsed by `tachyon_core::search_uri::parse`), `single_instance` writes `tachyon-launch.json` inside `paths.home` before signaling `Local\TachyonPaletteShow`. The `tachyon-show-event` thread reads and deletes `tachyon-launch.json` on wake and forwards `scope` and `query` in `UiMsg::Show`.
+
+

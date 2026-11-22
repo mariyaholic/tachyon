@@ -1,0 +1,117 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustc -V; cargo -V
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test --workspace
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: build release
+        run: cargo build --release --workspace
+
+      - name: Extract version
+        run: |
+          $content = Get-Content Cargo.toml -Raw
+          if ($content -match '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $cargoVer = $Matches[1]
+          } else {
+            throw "Failed to read [workspace.package].version from Cargo.toml"
+          }
+          if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') {
+            $ver = $Matches[1]
+            if ($ver -ne $cargoVer) {
+              throw "Tag version v$ver does not match Cargo.toml version $cargoVer"
+            }
+          } else {
+            $ver = $cargoVer
+          }
+          "VERSION=$ver" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Write-Host "Building release for version: $ver"
+
+      - name: Setup Inno Setup
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y
+          }
+          $isccPath = "C:\Program Files (x86)\Inno Setup 6\iscc.exe"
+          if (Test-Path $isccPath) {
+            $env:PATH += ";C:\Program Files (x86)\Inno Setup 6"
+          }
+
+      - name: Compile Installer
+        run: |
+          iscc "/DMyAppVersion=$env:VERSION" installer/tachyon.iss
+
+      - name: Build Portable Zip and Checksums
+        run: |
+          $stage = "target\installer\stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          
+          Copy-Item target\release\tachyon.exe $stage\
+          Copy-Item target\release\tachyon-idx.exe $stage\
+          if (Test-Path README.md) { Copy-Item README.md $stage\ }
+          Copy-Item LICENSE $stage\
+          Copy-Item crates\app\assets\fonts\OFL.txt $stage\
+
+          $zipName = "target\installer\tachyon-$env:VERSION-windows-x64.zip"
+          if (Test-Path $zipName) { Remove-Item -Force $zipName }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipName
+          Remove-Item -Recurse -Force $stage
+
+          New-Item -ItemType Directory -Force target\installer | Out-Null
+          $hashesPath = "target\installer\SHA256SUMS.txt"
+          if (Test-Path $hashesPath) { Remove-Item -Force $hashesPath }
+
+          Get-ChildItem target\installer\ -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)" | Out-File -Append -Encoding utf8 $hashesPath
+          }
+          Get-Content $hashesPath
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: target/installer/*
+
+      - name: GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: target/installer/*
+          generate_release_notes: true

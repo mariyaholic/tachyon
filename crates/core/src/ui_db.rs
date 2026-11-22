@@ -10,6 +10,9 @@
 //! CREATE TABLE history  (id INTEGER PRIMARY KEY, query TEXT NOT NULL, at INTEGER NOT NULL);
 //! CREATE TABLE pins     (query_key TEXT NOT NULL, path_key TEXT NOT NULL, path TEXT NOT NULL,
 //!                        at INTEGER NOT NULL, PRIMARY KEY (query_key, path_key)) WITHOUT ROWID;
+//! CREATE TABLE ui_update_state (id INTEGER PRIMARY KEY CHECK (id = 1), last_checked_at INTEGER,
+//!                               latest_version TEXT, release_url TEXT, dismissed_version TEXT,
+//!                               backoff_until INTEGER);
 //! ```
 
 use std::collections::{HashMap, HashSet};
@@ -22,6 +25,7 @@ use crate::db::map_sqlite_err;
 use crate::exit::{Error, Result};
 use crate::fold;
 use crate::rank::frecency;
+use crate::update::{UpdateState, ERROR_BACKOFF_SECS};
 
 pub const UI_DB_FILE: &str = "tachyon-ui.sqlite";
 pub const HISTORY_KEEP: usize = 200;
@@ -37,6 +41,13 @@ CREATE TABLE IF NOT EXISTS history (
 CREATE TABLE IF NOT EXISTS pins (
   query_key TEXT NOT NULL, path_key TEXT NOT NULL, path TEXT NOT NULL,
   at INTEGER NOT NULL, PRIMARY KEY (query_key, path_key)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ui_update_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  last_checked_at INTEGER,
+  latest_version TEXT,
+  release_url TEXT,
+  dismissed_version TEXT,
+  backoff_until INTEGER);
 ";
 
 /// Folded, trimmed query text. Pins and history de-duplication use it.
@@ -231,6 +242,75 @@ impl UiLedger {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(map_sqlite_err)
     }
+
+    pub fn read_update_state(&self) -> Result<UpdateState> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT last_checked_at, latest_version, release_url, dismissed_version, backoff_until
+                 FROM ui_update_state WHERE id = 1",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+        match rows.next().map_err(map_sqlite_err)? {
+            Some(r) => Ok(UpdateState {
+                last_checked_at: r.get(0).map_err(map_sqlite_err)?,
+                latest_version: r.get(1).map_err(map_sqlite_err)?,
+                release_url: r.get(2).map_err(map_sqlite_err)?,
+                dismissed_version: r.get(3).map_err(map_sqlite_err)?,
+                backoff_until: r.get(4).map_err(map_sqlite_err)?,
+            }),
+            None => Ok(UpdateState::default()),
+        }
+    }
+
+    pub fn record_update_check_success(
+        &self,
+        now: i64,
+        latest_version: &str,
+        release_url: &str,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO ui_update_state (id, last_checked_at, latest_version, release_url, backoff_until)
+                 VALUES (1, ?1, ?2, ?3, NULL)
+                 ON CONFLICT(id) DO UPDATE SET
+                   last_checked_at = excluded.last_checked_at,
+                   latest_version = excluded.latest_version,
+                   release_url = excluded.release_url,
+                   backoff_until = NULL",
+                params![now, latest_version, release_url],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    pub fn record_update_check_error(&self, now: i64) -> Result<()> {
+        let backoff_until = now.saturating_add(ERROR_BACKOFF_SECS);
+        self.conn
+            .execute(
+                "INSERT INTO ui_update_state (id, backoff_until)
+                 VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET
+                   backoff_until = excluded.backoff_until",
+                params![backoff_until],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    pub fn dismiss_update_version(&self, version: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO ui_update_state (id, dismissed_version)
+                 VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET
+                   dismissed_version = excluded.dismissed_version",
+                params![version],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -302,5 +382,32 @@ mod tests {
         l.forget_paths(&[r"C:\GONE.txt".to_string()]).unwrap();
         assert!(l.frecency_map(1).unwrap().is_empty());
         assert!(l.pin_keys("g").unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_state_round_trip() {
+        let l = UiLedger::open_memory().unwrap();
+        assert_eq!(l.read_update_state().unwrap(), UpdateState::default());
+
+        l.record_update_check_error(1000).unwrap();
+        let st = l.read_update_state().unwrap();
+        assert_eq!(st.backoff_until, Some(1000 + ERROR_BACKOFF_SECS));
+        assert_eq!(st.last_checked_at, None);
+
+        l.record_update_check_success(
+            2000,
+            "0.2.0",
+            "https://github.com/mariyaholic/tachyon/releases/tag/v0.2.0",
+        )
+        .unwrap();
+        let st = l.read_update_state().unwrap();
+        assert_eq!(st.last_checked_at, Some(2000));
+        assert_eq!(st.latest_version.as_deref(), Some("0.2.0"));
+        assert_eq!(st.backoff_until, None);
+
+        l.dismiss_update_version("0.2.0").unwrap();
+        let st = l.read_update_state().unwrap();
+        assert_eq!(st.dismissed_version.as_deref(), Some("0.2.0"));
+        assert_eq!(st.latest_version.as_deref(), Some("0.2.0"));
     }
 }

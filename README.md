@@ -7,7 +7,7 @@ _made by [maria](https://github.com/mariyaholic)_
 I made Tachyon to index file names on your drives and find them as you type.
 It is a small thing and I'm fond of it. The index keeps itself current from
 the NTFS change journal, and substring search runs on SQLite FTS5 trigrams.
-It indexes names only, not file contents, and has no network code.
+It indexes names only and sends no network traffic unless you run `tachyon update` or turn on weekly update checks.
 
 ## Layout
 
@@ -21,7 +21,22 @@ It indexes names only, not file contents, and has no network code.
 
 Running `tachyon.exe` with no arguments opens the palette window right away and
 re-opens it on `Ctrl+Alt+Space` (or on a second launch of `tachyon.exe`). Pass
-`--background` to start hidden (used by `tachyon autostart enable`).
+`--background` to start hidden (used by `tachyon autostart enable`), `--in <DIR>`
+to open scoped to a folder, or `--uri <URI>` to open from a `search-ms:` or
+`tachyon:` URI.
+
+Three optional Windows integrations are off by default and can be enabled via
+`tachyon integration <target> enable` (`disable` / `status`):
+
+- `context-menu`: adds "Search with Tachyon" to the Explorer folder, background,
+  and drive right-click menus (`HKCU\Software\Classes\...`), also offered as an
+  unchecked task in the installer.
+- `default-app`: registers Tachyon under per-user Windows Default Apps for
+  `search-ms:` and `tachyon:` URIs, also offered as an unchecked task in the
+  installer.
+- `win-search`: installs a low-level keyboard hook on the hotkey thread to
+  intercept `Win+S` and `Win+F` (leaving `Win+Shift+S` and other modified combos
+  untouched).
 
 The palette uses `eframe`/`egui` on Windows and paints from
 [`crates/app/src/theme.rs`](crates/app/src/theme.rs) in five families (`uika`,
@@ -30,11 +45,18 @@ controlled by `theme` (`system`, `dark`, or `light`) in `tachyon.toml`.
 The palette text face embeds Archivo Regular (`crates/app/assets/fonts/`,
 SIL Open Font License 1.1) with Segoe UI and Meiryo fallbacks.
 
-Notice what is not wired yet: `tachyon.exe` does not show a system tray icon,
-and the icon files under `crates/app/assets/icons/` (`tachyon.ico`,
-`tachyon.png`, `tachyon.svg`) are not embedded into the window or executable yet.
-Off Windows, `tachyon` without a subcommand exits with code `5` (unsupported),
-while the CLI subcommands work on Linux too.
+`crates/app/build.rs` embeds `tachyon.ico` into the Windows executable when
+`rc.exe` or `windres` is present. Notice what is not wired yet: `tachyon.exe` does
+not show a system tray icon. Off Windows, `tachyon` without a subcommand exits
+with code `5` (unsupported), while the CLI subcommands work on Linux too.
+
+## Install
+
+Non-programmers can download either the Windows installer
+(`tachyon-<version>-windows-x64-setup.exe`, supports per-user install without
+admin or per-machine install with admin for the NTFS change-journal service) or
+the portable archive (`tachyon-<version>-windows-x64.zip`) from GitHub Releases,
+plus `SHA256SUMS.txt` verification, with no Cargo toolchain required.
 
 ## Quickstart
 
@@ -73,6 +95,16 @@ the last 200 queries in `tachyon-ui.sqlite`), match tier (`Exact`, `Prefix`,
 `WordStart`, `Acronym`, `Substring`, `Subsequence`), program boost on short
 queries, frecency, shorter path, and newer modified time. Run `tachyon why <path>`
 to see why a path is or is not findable.
+
+## Updates
+
+Update checks are off by default (`update_check = "off"`). When set to
+`"weekly"` (or checked manually with `tachyon update`), Tachyon sends a single
+HTTPS `HEAD` request to `https://github.com/mariyaholic/tachyon/releases/latest`
+with redirects disabled and reads the `Location` header. The response body is
+zero bytes, no background polling loop or timer thread runs while idle, failed
+checks back off for 24 hours, and `tachyon update --dismiss` hides a version
+notice.
 
 ## Exit codes
 
