@@ -287,3 +287,30 @@ Flags (`query.rs:174-176,250-256`):
 | G-Q4 | The progress budget also covers path resolution inside `collect_rows`, so a slow path lookup can end a scan early. | harmless: the stop is reported through `stopped` and `more` |
 | G-Q5 | The wall-clock budget makes the cut-off depend on machine load: a query preempted for more than 15 ms during a scan reports `more` with fewer rows. | harmless: the flags say so and the next keystroke or page re-runs the query |
 | G-Q6 | Offline volumes (`volume.<id>.offline = 1`) marked `query.stale`, `index_mark`, and `probe` health stale. | fixed: excluded offline volumes from `query_with`, `index_mark`, and `read_ledger_health` |
+
+## 8. Update check
+
+### Stored state
+
+| Place | Fields |
+|---|---|
+| `tachyon-ui.sqlite` `ui_update_state` | `last_checked_at`, `latest_version`, `release_url`, `dismissed_version`, `backoff_until` |
+| `tachyon.toml` | `update_check` (`Off` or `Weekly`) |
+
+### Transition and evaluation rules
+
+- **`should_auto_check`**:
+  - Config `update_check == Off` -> `false`
+  - `now < backoff_until` -> `false`
+  - `last_checked_at == None` -> `true`
+  - `now - last_checked_at >= 604800` (7 days) -> `true`
+  - Otherwise -> `false`
+- **`available_update`**:
+  - Evaluates true when `latest > current`, `dismissed_version != latest`, and `release_url` prefix is validated against `https://github.com/mariyaholic/tachyon/releases/tag/`.
+
+### Concurrency and resource guarantees
+
+- `CHECK_IN_FLIGHT` `AtomicBool` with an RAII drop guard ensuring the flag resets on exit.
+- A single short-lived thread spawned only on `PaletteApp::show` when `should_auto_check` is true.
+- 3-second WinHTTP timeouts, `WINHTTP_DISABLE_REDIRECTS`, zero-byte body transferred on `HEAD`, and a 24-hour backoff stored on network error.
+

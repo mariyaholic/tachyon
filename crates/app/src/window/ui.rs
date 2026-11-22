@@ -437,6 +437,13 @@ pub fn draw(
                     .color(c(theme::active().muted))
                     .small(),
             );
+            if let Some(avail) = &ctl.state.available_update {
+                ui.label(
+                    egui::RichText::new(format!("v{} available", avail.version))
+                        .color(c(theme::active().accent))
+                        .small(),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let mut count = ctl.state.count_text();
                 if ctl.state.sizes_partial {

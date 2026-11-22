@@ -2,6 +2,14 @@
 
 ## Threads
 
+### installer-and-updates (open)
+- From→To: gemini.scout → orchestrator
+- Done: updated README.md intro, palette window icon notes, install instructions, and updates section; updated docs/settings.md with update_check key and tachyon-ui.sqlite update state caching; added section 8 Update check in docs/state-machines.md with states, transition rules, and concurrency guarantees; added installer-and-updates thread in WORKSTACK.md
+- Next: verify builds and tag release
+- Files: README.md, docs/settings.md, docs/state-machines.md, WORKSTACK.md
+- Verify: documentation edits follow plain-prose rules and reflect codebase implementation accurately
+- Blockers: none
+
 ### backlog-f01-f29 (open)
 - From→To: claude.impl → claude.tower
 - Done: F01-F29 implemented per `docs/architecture-baseline.md`; R01-R09 untouched; no migration, no light colours; deviations are listed in the baseline's "## Deviations"; settings and search syntax in `docs/settings.md`
@@ -47,5 +55,13 @@
 - Next: wire `crates/app/assets/icons/tachyon.ico` / `tachyon.png` if desired before tagging, decide on `docs/spec-m0.md` external atlas links and `crates/idx/src/service.rs:446` test path, run `x86_64-pc-windows-gnu` clippy and Windows hardware verification, and commit
 - Files: Cargo.toml, README.md, WORKSTACK.md, docs/design-system.md, docs/state-machines.md, crates/core/Cargo.toml, crates/idx/Cargo.toml, crates/app/Cargo.toml, crates/core/src/{query,refresh,probe}.rs, crates/idx/src/{usn_live,supervisor}.rs, crates/app/src/{actions,palette,tray}.rs, crates/app/src/window/{mod,ui,hotkey_thread}.rs
 - Verify: `cargo fmt --all --check` (pass), `cargo clippy --workspace --all-targets -- -D warnings` (pass, 0 warnings), `cargo test --workspace` (pass: 54+24+8+74+54 = 214 passed, 2 ignored nightly benchmarks); `x86_64-pc-windows-gnu` target not installed on this host
+- Blockers: none
+
+### installer-and-updates (open)
+- From→To: gemini.tower → orchestrator
+- Done: added Windows Inno Setup script (`installer/tachyon.iss`), GitHub release workflow (`.github/workflows/release.yml`), zero-dependency Windows icon resource build script (`crates/app/build.rs`), pure update state machine (`crates/core/src/update.rs`), `update_check` setting (`crates/core/src/config.rs`), `ui_update_state` table (`crates/core/src/ui_db.rs`), WinHTTP HEAD update checker (`crates/app/src/update_check.rs`), `tachyon update` CLI command (`crates/app/src/lib.rs`), palette footer and non-blocking show hook (`crates/app/src/{palette.rs,window/mod.rs,window/ui.rs}`), and updated `README.md`, `docs/settings.md`, and `docs/state-machines.md`; applied State-Machine Auditor fixes: `write_bool_key` + `Command::Autostart` persistence (C1), safe `NotFound`/BOM/pre-write TOML validation in `config.rs` (M3), `AppMutex`, `runasoriginaluser`, `[Code]` process/service stop, and `service remove` upgrade path in `tachyon.iss` (C2/C3), `ilammy/msvc-dev-cmd@v1`, tag-vs-`Cargo.toml` check, `.o` GNU output, and `cargo:warning` in `release.yml`/`build.rs` (M1/M2), and `ledger.is_some()` + initial non-background check, backoff/backward-clock handling, `--check` before `--dismiss` + updated policy JSON, and `dismissed >= latest` (L1-L4)
+- Next: verify `installer/tachyon.iss`, `.github/workflows/release.yml`, `crates/app/build.rs` icon embedding, and WinHTTP `HEAD` update check on a Windows runner or real Windows machine, then commit and tag when ready
+- Files: Cargo.toml, installer/tachyon.iss, .github/workflows/release.yml, crates/app/build.rs, crates/core/src/{lib,config,ui_db,update}.rs, crates/app/src/{lib,palette,update_check}.rs, crates/app/src/window/{mod,ui}.rs, README.md, docs/{settings,state-machines}.md, WORKSTACK.md
+- Verify: `cargo fmt --all --check` (pass), `cargo clippy --workspace --all-targets --offline -- -D warnings` (pass, 0 warnings), `cargo test --workspace --offline` (pass: 57+24+8+81+54 = 224 passed, 2 ignored nightly benchmarks); `x86_64-pc-windows-gnu` and `iscc` not installed on this host
 - Blockers: none
 
