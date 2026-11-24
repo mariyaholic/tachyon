@@ -90,13 +90,17 @@ jobs:
           Stop-Process -Id $idx.Id -Force
           Get-Content "$env:RUNNER_TEMP\idx-err.txt" -Tail 30
           if (-not ($found -and $ren -and $oldGone -and $del)) { exit 1 }
+          # The last query's exit code (7, no match) would otherwise become the step's.
+          exit 0
 
       - name: smoke - rowid conversion of an index built by the previous commit
         continue-on-error: true
         env:
           UIKA_HOME: ${{ runner.temp }}\uika-old
         run: |
-          git worktree add $env:RUNNER_TEMP\old b7e8e70
+          # The checkout is shallow: fetch the old commit by its full hash first.
+          git fetch --depth 1 origin b7e8e70fc90bd2fa96b2511d2c6a4264c83e659c
+          git worktree add $env:RUNNER_TEMP\old b7e8e70fc90bd2fa96b2511d2c6a4264c83e659c
           Push-Location $env:RUNNER_TEMP\old
           cargo build --release -p tachyon --target-dir $env:RUNNER_TEMP\old-target
           Pop-Location
@@ -110,23 +114,36 @@ jobs:
           $c2 = Measure-Command { & target\release\tachyon.exe index --walk $env:RUNNER_TEMP\tiny | Out-Host }
           "second start seconds=$([math]::Round($c2.TotalSeconds,1)) (conversion is a no-op)"
           & target\release\tachyon.exe query notepad.exe | Select-Object -First 3
+          exit 0
 
       - name: smoke - service install, start, stop, remove
         continue-on-error: true
         run: |
           $t = "target\release\tachyon.exe"
+          $ok = $true
           & $t service install; "install exit=$LASTEXITCODE"
-          sc.exe qc tachyon-idx
+          sc.exe qc TachyonIdx
+          sc.exe qfailure TachyonIdx
           & $t service start; "start exit=$LASTEXITCODE"
           Start-Sleep -Seconds 20
-          sc.exe query tachyon-idx
+          $q = sc.exe query TachyonIdx | Out-String; $q
+          if ($q -notmatch "RUNNING") { "service is not running"; $ok = $false }
+          $st = & $t status --json | ConvertFrom-Json
+          "indexer_running=$($st.indexer_running) last_error=$($st.last_error.detail)"
+          if (-not $st.indexer_running) { $ok = $false }
           "service db candidates:"
           Get-ChildItem -ErrorAction SilentlyContinue "C:\Windows\System32\config\systemprofile\AppData\Local\uika", $env:UIKA_HOME | Format-Table FullName, Length
           & $t service stop; "stop exit=$LASTEXITCODE"
           Start-Sleep -Seconds 5
-          sc.exe query tachyon-idx
+          sc.exe query TachyonIdx
+          $st = & $t status --json | ConvertFrom-Json
+          "after stop indexer_running=$($st.indexer_running) (want False)"
+          if ($st.indexer_running) { $ok = $false }
           & $t service remove; "remove exit=$LASTEXITCODE"
-          sc.exe query tachyon-idx; "query after remove exit=$LASTEXITCODE (1060 = gone)"
+          sc.exe query TachyonIdx | Out-Null; "query after remove exit=$LASTEXITCODE (1060 = gone)"
+          if ($LASTEXITCODE -ne 1060) { $ok = $false }
+          if (-not $ok) { exit 1 }
+          exit 0
 
       - name: smoke - palette process
         continue-on-error: true
