@@ -235,7 +235,7 @@ fn write_dir_sizes(
     Ok(sized)
 }
 
-/// Re-reads the size of specific files (create, extend, truncate, overwrite records).
+/// Sizes of the files in `frns`, read from their folders. See [`refresh_sizes_until`].
 pub fn refresh_sizes(
     conn: &mut Connection,
     volume_id: i64,
@@ -244,29 +244,67 @@ pub fn refresh_sizes(
     frns: &[i64],
     lister: &dyn DirLister,
 ) -> Result<usize> {
+    refresh_sizes_until(conn, volume_id, mount, root_frn, frns, lister, &|| false)
+}
+
+/// Writes the current size of each file in `frns`. Files are grouped by folder and each folder
+/// is listed once, so a batch of 500 changes in one busy folder costs one listing, not 500. The
+/// listings run before the write transaction, so the write lock is held only for the updates,
+/// and `stop` is checked between folders: a stop lands within one listing.
+pub fn refresh_sizes_until(
+    conn: &mut Connection,
+    volume_id: i64,
+    mount: &str,
+    root_frn: Option<i64>,
+    frns: &[i64],
+    lister: &dyn DirLister,
+    stop: &dyn Fn() -> bool,
+) -> Result<usize> {
     let mut cache = FrnCache::default();
-    let mut updated = 0;
-    let tx = conn.transaction().map_err(map_sqlite_err)?;
+    let mut by_dir: HashMap<String, Vec<(i64, String)>> = HashMap::new();
     for frn in frns {
-        let path = resolve_frn_path(&tx, &mut cache, volume_id, *frn, mount, root_frn)?;
+        let path = resolve_frn_path(conn, &mut cache, volume_id, *frn, mount, root_frn)?;
         let dir = tachyon_core::access::parent_dir(&path);
         let name = path[dir.len()..].trim_start_matches(['\\', '/']);
         if dir.is_empty() || name.is_empty() {
             continue;
         }
+        by_dir
+            .entry(dir.to_string())
+            .or_default()
+            .push((*frn, fold::key(name)));
+    }
+    let mut sizes: Vec<(i64, i64)> = Vec::new();
+    for (dir, files) in &by_dir {
+        if stop() {
+            break;
+        }
         let Some(listed) = lister.list(dir) else {
             continue;
         };
-        let want = fold::key(name);
-        if let Some(e) = listed
+        let found: HashMap<String, i64> = listed
             .iter()
-            .find(|e| !e.is_dir && fold::key(&e.name) == want)
-        {
-            updated += tx
-                .execute(
-                    "UPDATE tachyon_files SET size = ?3 WHERE volume_id = ?1 AND frn = ?2",
-                    params![volume_id, frn, e.size],
-                )
+            .filter(|e| !e.is_dir)
+            .map(|e| (fold::key(&e.name), e.size))
+            .collect();
+        for (frn, key) in files {
+            if let Some(size) = found.get(key) {
+                sizes.push((*frn, *size));
+            }
+        }
+    }
+    if sizes.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction().map_err(map_sqlite_err)?;
+    let mut updated = 0;
+    {
+        let mut upd = tx
+            .prepare_cached("UPDATE tachyon_files SET size = ?3 WHERE volume_id = ?1 AND frn = ?2")
+            .map_err(map_sqlite_err)?;
+        for (frn, size) in &sizes {
+            updated += upd
+                .execute(params![volume_id, frn, size])
                 .map_err(map_sqlite_err)?;
         }
     }
@@ -384,6 +422,25 @@ mod tests {
             get_meta(&conn, &sizes_key(vol)).unwrap().as_deref(),
             Some("partial")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_lists_each_folder_once_per_batch() {
+        struct Counting(Cell<usize>, Fake);
+        impl DirLister for Counting {
+            fn list(&self, dir: &str) -> Option<Vec<ListedEntry>> {
+                self.0.set(self.0.get() + 1);
+                self.1.list(dir)
+            }
+        }
+        let (dir, mut conn, vol) = setup("refresh-once");
+        let lister = Counting(Cell::new(0), fake());
+        // 101 and 103 are both in C:\d; 103 is no longer on disk, so only 101 gets a size.
+        let n = refresh_sizes(&mut conn, vol, r"C:\", Some(5), &[101, 103], &lister).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(size_of(&conn, 101), Some(42));
+        assert_eq!(lister.0.get(), 1, "both files share a folder");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -15,7 +15,7 @@ use tachyon_core::db::{map_sqlite_err, record_event, set_meta};
 use tachyon_core::exit::{Error, Result};
 
 use crate::busy::retry_busy;
-use crate::stat_pass::{refresh_sizes, DirLister};
+use crate::stat_pass::{refresh_sizes_until, DirLister};
 use crate::usn::{
     apply_usn_batch_with, parse_usn_records, BatchOptions, SubtreeWalk, UsnRecord,
     USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION,
@@ -286,13 +286,14 @@ pub fn pump_journal(
             })?;
             if !out.size_refresh.is_empty() {
                 report.sizes_refreshed += retry_busy(stop, || {
-                    refresh_sizes(
+                    refresh_sizes_until(
                         conn,
                         vol.volume_id,
                         vol.mount,
                         Some(vol.root_frn),
                         &out.size_refresh,
                         lister,
+                        stop,
                     )
                 })?;
             }
