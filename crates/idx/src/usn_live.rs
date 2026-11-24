@@ -216,6 +216,8 @@ pub struct LiveVolume<'a> {
     pub volume_id: i64,
     pub mount: &'a str,
     pub root_frn: i64,
+    /// Where the pump reports what it is doing and how far the catch-up got.
+    pub signal: Option<&'a crate::supervisor::StopSignal>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -246,6 +248,12 @@ pub fn pump_journal(
     let mut report = PumpReport::default();
     let mut cursor = start_usn;
     let mut live = false;
+    let note = |what: &'static str, at: i64| {
+        if let Some(sig) = vol.signal {
+            sig.set_activity(what);
+            sig.set_progress(at, live_at);
+        }
+    };
     while !stop() {
         if !live && cursor >= live_at {
             live = true;
@@ -254,6 +262,7 @@ pub fn pump_journal(
                 break;
             }
         }
+        note(if live { "wait" } else { "read" }, cursor);
         let Some((next, records)) = source.read(cursor)? else {
             break;
         };
@@ -271,6 +280,7 @@ pub fn pump_journal(
             } else {
                 chunk.last().map_or(cursor, |r| r.usn)
             };
+            note("apply", cursor);
             // A lost write lock rolls the whole batch back, so it can run again.
             let out = retry_busy(stop, || {
                 apply_usn_batch_with(
@@ -285,6 +295,7 @@ pub fn pump_journal(
                 )
             })?;
             if !out.size_refresh.is_empty() {
+                note("sizes", cursor);
                 report.sizes_refreshed += retry_busy(stop, || {
                     refresh_sizes_until(
                         conn,
@@ -296,6 +307,9 @@ pub fn pump_journal(
                         stop,
                     )
                 })?;
+            }
+            if !out.subtree_walks.is_empty() {
+                note("walk", cursor);
             }
             for w in &out.subtree_walks {
                 report.subtrees_walked += retry_busy(stop, || walk(conn, w))?;
@@ -728,6 +742,7 @@ pub fn run_usn_volume(
             })?;
             // One drive loads at a time: two loads would fight over the disk heads and the
             // single SQLite write lock, and both would take longer than running in turn.
+            stop.set_activity("load gate");
             let Some(_gate) = crate::initial::acquire_load_gate(&halt) else {
                 return Ok(());
             };
@@ -741,6 +756,7 @@ pub fn run_usn_volume(
                 mount,
                 root_frn: root,
             };
+            stop.set_activity("load");
             let report = initial_load_until(
                 &mut conn,
                 &target,
@@ -781,6 +797,7 @@ pub fn run_usn_volume(
             volume_id: vol,
             mount,
             root_frn: root,
+            signal: Some(stop),
         };
         let caught_up = std::cell::Cell::new(false);
         pump_journal(
@@ -810,6 +827,8 @@ pub fn run_usn_volume(
             &|| stop.is_stopped() || (once && caught_up.get()),
             &now,
         )?;
+        // The scope now waits for the size pass to see its stop flag.
+        stop.set_activity("size pass join");
         Ok(())
     })
 }
@@ -1028,6 +1047,7 @@ mod tests {
             volume_id: vol,
             mount: r"C:\",
             root_frn: 5,
+            signal: None,
         };
         let mut walks = 0;
         let mut went_live = 0;
@@ -1142,6 +1162,7 @@ mod tests {
                 volume_id: vol,
                 mount: r"C:\",
                 root_frn: 5,
+                signal: None,
             };
             let rep = pump_journal(
                 &mut pump_conn,
@@ -1188,6 +1209,7 @@ mod tests {
             volume_id: vol,
             mount: r"C:\",
             root_frn: 5,
+            signal: None,
         };
         pump_journal(
             &mut conn,
@@ -1225,6 +1247,7 @@ mod tests {
             volume_id: vol,
             mount: r"C:\",
             root_frn: 5,
+            signal: None,
         };
         let rep = pump_journal(
             &mut conn,

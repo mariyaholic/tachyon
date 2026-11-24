@@ -58,6 +58,11 @@ pub struct StopSignal {
     poked: AtomicBool,
     lock: Mutex<()>,
     cv: Condvar,
+    /// What the worker is doing, for the `shutdown` event: a stop that takes long names it.
+    activity: Mutex<&'static str>,
+    /// Journal cursor and the catch-up target, for the same event.
+    cursor: std::sync::atomic::AtomicI64,
+    target: std::sync::atomic::AtomicI64,
 }
 
 /// How [`StopSignal::wait_or_poke`] ended.
@@ -71,6 +76,28 @@ pub enum Wake {
 impl StopSignal {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Records what the worker does now (`read`, `apply`, `sizes`, `walk`, ...).
+    pub fn set_activity(&self, what: &'static str) {
+        *self.activity.lock().unwrap_or_else(|e| e.into_inner()) = what;
+    }
+
+    pub fn activity(&self) -> &'static str {
+        *self.activity.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records the journal position and the catch-up target.
+    pub fn set_progress(&self, cursor: i64, target: i64) {
+        self.cursor.store(cursor, Ordering::Relaxed);
+        self.target.store(target, Ordering::Relaxed);
+    }
+
+    pub fn progress(&self) -> (i64, i64) {
+        (
+            self.cursor.load(Ordering::Relaxed),
+            self.target.load(Ordering::Relaxed),
+        )
     }
 
     pub fn stop(&self) {
@@ -234,7 +261,7 @@ impl Supervisor {
             .collect();
         for k in keys {
             if let Some(t) = self.tasks.remove(&k) {
-                join_task(t, platform);
+                let _ = join_task(t, platform);
             }
         }
     }
@@ -280,30 +307,46 @@ impl Supervisor {
         }
     }
 
-    /// Returns how long each worker took to end after the stop, by mount.
-    pub fn shutdown(&mut self, platform: &dyn Platform) -> Vec<(String, Duration)> {
+    /// Returns, by mount, how long each worker took to end after the stop and what it was doing
+    /// when the stop arrived.
+    pub fn shutdown(&mut self, platform: &dyn Platform) -> Vec<(String, Duration, String)> {
         let started = Instant::now();
-        for t in self.tasks.values() {
+        let mut doing = BTreeMap::new();
+        for (k, t) in &self.tasks {
+            let (cursor, target) = t.stop.progress();
+            doing.insert(
+                k.clone(),
+                format!("{}, usn {cursor} of {target}", t.stop.activity()),
+            );
             t.stop.stop();
         }
         let mut took = Vec::new();
-        for (_, t) in std::mem::take(&mut self.tasks) {
+        for (k, t) in std::mem::take(&mut self.tasks) {
             let mount = t.entry.mount.clone();
-            join_task(t, platform);
-            took.push((mount, started.elapsed()));
+            let last = join_task(t, platform);
+            let at_stop = doing.remove(&k).unwrap_or_default();
+            took.push((
+                mount,
+                started.elapsed(),
+                format!("at stop {at_stop}; last {last}"),
+            ));
         }
         took
     }
 }
 
-fn join_task(t: Task, platform: &dyn Platform) {
+/// Stops and joins one worker. Returns the last activity it reported before it ended.
+fn join_task(t: Task, platform: &dyn Platform) -> &'static str {
     t.stop.stop();
+    let mut last = t.stop.activity();
     // The worker may be blocked in the kernel. Interrupt until it returns.
     while !t.handle.is_finished() {
+        last = t.stop.activity();
         platform.cancel_io(&t.handle);
         std::thread::sleep(Duration::from_millis(10));
     }
     let _ = t.handle.join();
+    last
 }
 
 fn drive_letter(mount: &str) -> Option<char> {
@@ -374,7 +417,7 @@ pub fn run_with_backoff(
     // worker was doing when the stop arrived.
     let detail = took
         .iter()
-        .map(|(mount, d)| {
+        .map(|(mount, d, doing)| {
             let phase = list_volumes(&conn)
                 .ok()
                 .and_then(|vs| {
@@ -387,7 +430,7 @@ pub fn run_with_backoff(
                         .flatten()
                 })
                 .unwrap_or_else(|| "-".to_string());
-            format!("{mount} {} ms ({phase})", d.as_millis())
+            format!("{mount} {} ms ({phase}; {doing})", d.as_millis())
         })
         .collect::<Vec<_>>()
         .join(", ");
