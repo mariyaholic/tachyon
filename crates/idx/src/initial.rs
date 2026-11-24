@@ -641,6 +641,19 @@ mod tests {
         )
         .unwrap();
         eprintln!("{n} records: indexed {} in {:?}", r.indexed, t.elapsed());
+
+        // One journal batch on the loaded volume: 256 deletes of leaf files and 256 changes
+        // under a folder that is not indexed (each drops its subtree, which is empty).
+        let mut batch = Vec::new();
+        for i in 0..256 {
+            let mut d = rec(frn_of(n - 1 - i), 5, false, "gone.txt");
+            d.reason = crate::usn::USN_REASON_FILE_DELETE;
+            batch.push(d);
+            batch.push(rec(9_000_000_000 + i, 8_999_999_999, false, "tmp.txt"));
+        }
+        let t = std::time::Instant::now();
+        crate::usn::apply_usn_batch(&mut conn, vol, r"C:\", Some(5), &batch, 20, 1).unwrap();
+        eprintln!("apply of {} records: {:?}", batch.len(), t.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

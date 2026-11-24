@@ -218,6 +218,11 @@ pub fn apply_usn_batch(
 }
 
 /// Removes `frn` and every descendant from both tables.
+///
+/// The recursive step is written `sub CROSS JOIN tachyon_files`: CROSS JOIN fixes `sub` as the
+/// outer loop, so each step searches the parent index on (volume_id, parent_frn). With a plain
+/// JOIN, SQLite put `tachyon_files` outside and searched on volume_id alone, scanning the whole
+/// volume's index at every level for every deleted file.
 fn delete_subtree(tx: &Transaction<'_>, volume_id: i64, frn: i64) -> Result<()> {
     let descendants: Vec<i64> = {
         let mut stmt = tx
@@ -226,8 +231,8 @@ fn delete_subtree(tx: &Transaction<'_>, volume_id: i64, frn: i64) -> Result<()> 
                    SELECT ?2
                    UNION ALL
                    SELECT f.frn FROM sub s
-                   JOIN tachyon_files f INDEXED BY tachyon_files_parent ON f.parent_frn = s.frn
-                   WHERE f.volume_id = ?1
+                   CROSS JOIN tachyon_files f INDEXED BY tachyon_files_parent
+                   WHERE f.volume_id = ?1 AND f.parent_frn = s.frn
                  )
                  SELECT frn FROM sub",
             )
@@ -395,13 +400,13 @@ pub fn apply_usn_batch_with(
                        WHERE volume_id = ?1 AND parent_frn = ?2
                        UNION ALL
                        SELECT f.frn, s.lvl + 1 FROM sub s
-                       JOIN tachyon_files f INDEXED BY tachyon_files_parent ON f.parent_frn = s.frn
-                       WHERE f.volume_id = ?1
+                       CROSS JOIN tachyon_files f INDEXED BY tachyon_files_parent
+                       WHERE f.volume_id = ?1 AND f.parent_frn = s.frn
                      )
                      SELECT f.frn, f.name, s.lvl
-                     FROM tachyon_files f
-                     JOIN sub s ON f.frn = s.frn
-                     WHERE f.volume_id = ?1",
+                     FROM sub s
+                     CROSS JOIN tachyon_files f
+                     WHERE f.volume_id = ?1 AND f.frn = s.frn",
                 )
                 .map_err(map_sqlite_err)?;
             let rows = stmt
