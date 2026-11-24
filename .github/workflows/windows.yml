@@ -143,6 +143,8 @@ jobs:
           $w = [Diagnostics.Stopwatch]::StartNew()
           while ($w.Elapsed.TotalSeconds -lt 30 -and ((sc.exe query TachyonIdx | Out-String) -notmatch "STOPPED")) { Start-Sleep -Milliseconds 250 }
           "stopped after seconds=$([math]::Round($w.Elapsed.TotalSeconds,1)) (SCM wait hint 15)"
+          $db = Join-Path $env:UIKA_HOME "sugu.sqlite"
+          python -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); [print('event',r) for r in c.execute('select at,kind,detail from tachyon_events order by id desc limit 12')]" $db
           sc.exe query TachyonIdx
           $st = & $t status --json | ConvertFrom-Json
           "after stop indexer_running=$($st.indexer_running) (want False)"

@@ -280,13 +280,19 @@ impl Supervisor {
         }
     }
 
-    pub fn shutdown(&mut self, platform: &dyn Platform) {
+    /// Returns how long each worker took to end after the stop, by mount.
+    pub fn shutdown(&mut self, platform: &dyn Platform) -> Vec<(String, Duration)> {
+        let started = Instant::now();
         for t in self.tasks.values() {
             t.stop.stop();
         }
+        let mut took = Vec::new();
         for (_, t) in std::mem::take(&mut self.tasks) {
+            let mount = t.entry.mount.clone();
             join_task(t, platform);
+            took.push((mount, started.elapsed()));
         }
+        took
     }
 }
 
@@ -359,9 +365,42 @@ pub fn run_with_backoff(
         poll,
         backoff,
     );
-    sup.shutdown(platform.as_ref());
+    let stop_asked = Instant::now();
+    let took = sup.shutdown(platform.as_ref());
     // Readers stop treating the index as live at once instead of after HEARTBEAT_FRESH.
     beat(&conn, 0);
+    // A service must stop within the wait hint it reports (15 s), so the stop time of each
+    // worker is kept where `tachyon status` and support can read it. The phase says what the
+    // worker was doing when the stop arrived.
+    let detail = took
+        .iter()
+        .map(|(mount, d)| {
+            let phase = list_volumes(&conn)
+                .ok()
+                .and_then(|vs| {
+                    vs.into_iter()
+                        .find(|v| task_key(&v.mount) == task_key(mount))
+                })
+                .and_then(|v| {
+                    tachyon_core::db::get_meta(&conn, &format!("volume.{}.phase", v.id))
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or_else(|| "-".to_string());
+            format!("{mount} {} ms ({phase})", d.as_millis())
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = record_event(
+        &conn,
+        Utc::now().timestamp(),
+        None,
+        "shutdown",
+        &format!(
+            "workers stopped in {} ms: {detail}",
+            stop_asked.elapsed().as_millis()
+        ),
+    );
     if let Err(e) = &outcome {
         let _ = record_event(
             &conn,
