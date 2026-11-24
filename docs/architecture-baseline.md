@@ -444,3 +444,9 @@ silent, ambiguous or could not be followed as written.
   `tachyon_fts` when no other volume has rows, and otherwise deletes the volume's keyed rowid range.
   The size pass runs in Windows background mode (low I/O priority). The enumeration is no longer
   bounded by the captured USN.
+- **Parent lookups pin their index (2026-11-24).** Without table statistics SQLite chose the
+  `tachyon_files` primary key for `volume_id = ? AND parent_frn = ?`, which matches on
+  `volume_id` alone, so every child lookup scanned the whole volume. Every query that filters on
+  `parent_frn` now names `INDEXED BY tachyon_files_parent`. The phase B load also writes FTS rows
+  in 8192-row batches sorted by rowid with no delete before each insert, so FTS5 keeps terms in
+  memory instead of writing a segment per row.

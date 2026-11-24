@@ -21,6 +21,12 @@ use crate::busy::retry_busy;
 use crate::usn::{UsnRecord, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 
 pub const LOAD_BATCH: usize = 512;
+/// Rows per FTS transaction in phase B. FTS5 keeps new terms in memory only while rowids rise:
+/// an insert at or below the last rowid written (or any delete) flushes them to a new on-disk
+/// segment first. Phase B visits rows in tree order, not rowid order, so each batch is sorted by
+/// rowid; a batch then costs one segment instead of one per row, and the merge work that grows
+/// with the segment count stays flat.
+pub const FTS_BATCH: usize = 8192;
 
 static LOAD_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -197,7 +203,7 @@ fn load(
         let children: Vec<(i64, String, String)> = {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT frn, name, kind FROM tachyon_files
+                    "SELECT frn, name, kind FROM tachyon_files INDEXED BY tachyon_files_parent
                      WHERE volume_id = ?1 AND parent_frn = ?2",
                 )
                 .map_err(map_sqlite_err)?;
@@ -222,15 +228,15 @@ fn load(
                 stack.push((frn, path.clone(), dir_depth + 1));
             }
             fts_rows.push((frn, name, path, dir_depth + 1));
-            if fts_rows.len() >= LOAD_BATCH {
-                retry_busy(stop, || flush_fts(conn, vol, &fts_rows))?;
+            if fts_rows.len() >= FTS_BATCH {
+                retry_busy(stop, || flush_fts(conn, vol, &mut fts_rows))?;
+                report.indexed += fts_rows.len();
                 fts_rows.clear();
-                report.indexed += LOAD_BATCH;
             }
         }
     }
     report.indexed += fts_rows.len();
-    retry_busy(stop, || flush_fts(conn, vol, &fts_rows))?;
+    retry_busy(stop, || flush_fts(conn, vol, &mut fts_rows))?;
     fts_rows.clear();
 
     report.excluded_or_orphaned = retry_busy(stop, || {
@@ -308,18 +314,22 @@ fn insert_raw(conn: &mut Connection, vol: i64, recs: &[UsnRecord]) -> Result<()>
     tx.commit().map_err(map_sqlite_err)
 }
 
-fn flush_fts(conn: &mut Connection, vol: i64, rows: &[(i64, String, String, i64)]) -> Result<()> {
+fn flush_fts(
+    conn: &mut Connection,
+    vol: i64,
+    rows: &mut [(i64, String, String, i64)],
+) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    rows.sort_unstable_by_key(|r| usn_fts_rowid(vol, r.0));
     let tx = conn.transaction().map_err(map_sqlite_err)?;
     {
         let mut depth = tx
             .prepare_cached("UPDATE tachyon_files SET depth = ?3 WHERE volume_id = ?1 AND frn = ?2")
             .map_err(map_sqlite_err)?;
-        let mut del = tx
-            .prepare_cached("DELETE FROM tachyon_fts WHERE rowid = ?1")
-            .map_err(map_sqlite_err)?;
+        // The load started from an empty volume (`clear_leftovers`), so no row has an FTS entry
+        // yet and the insert needs no delete before it. A delete would flush the pending terms.
         let mut ins = tx
             .prepare_cached(
                 "INSERT INTO tachyon_fts (rowid, name, path, volume_id, frn)
@@ -330,10 +340,14 @@ fn flush_fts(conn: &mut Connection, vol: i64, rows: &[(i64, String, String, i64)
             depth
                 .execute(params![vol, frn, d])
                 .map_err(map_sqlite_err)?;
-            let rowid = usn_fts_rowid(vol, *frn);
-            del.execute([rowid]).map_err(map_sqlite_err)?;
-            ins.execute(params![rowid, fold::fts_name(name), path, vol, frn])
-                .map_err(map_sqlite_err)?;
+            ins.execute(params![
+                usn_fts_rowid(vol, *frn),
+                fold::fts_name(name),
+                path,
+                vol,
+                frn
+            ])
+            .map_err(map_sqlite_err)?;
         }
     }
     tx.commit().map_err(map_sqlite_err)
@@ -588,6 +602,45 @@ mod tests {
         .unwrap();
         assert!(r.cancelled);
         assert_eq!(get_volume(&conn, vol).unwrap().unwrap().next_usn, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `cargo test -p tachyon-idx --release --lib load_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn load_speed() {
+        let (dir, mut conn, vol) = setup("speed");
+        let n: i64 = std::env::var("N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300_000);
+        // Entry i sits in folder i / 20 (folder 0 is the root), and entries below n / 20 are the
+        // folders. Each folder holds 20 entries and the tree is about log20(n) deep.
+        let mut batches = Vec::new();
+        let mut b = Vec::new();
+        let frn_of = |i: i64| 1000 + i;
+        for i in 0..n {
+            let d = i / 20;
+            let parent = if d == 0 { 5 } else { frn_of(d) };
+            let dir = i < n / 20;
+            b.push(rec(frn_of(i), parent, dir, &format!("name_{i}_report.txt")));
+            if b.len() == 4096 {
+                batches.push(std::mem::take(&mut b));
+            }
+        }
+        batches.push(b);
+        let t = std::time::Instant::now();
+        let mut src = VecSource(batches);
+        let r = initial_load(
+            &mut conn,
+            &target(vol),
+            &mut src,
+            &Excludes::new(vec![], true),
+            10,
+            1,
+        )
+        .unwrap();
+        eprintln!("{n} records: indexed {} in {:?}", r.indexed, t.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

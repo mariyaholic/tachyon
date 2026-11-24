@@ -152,7 +152,7 @@ fn find_dir(conn: &Connection, vol: &VolumeRow, comps: &[String]) -> Result<Opti
     for c in comps {
         let next: Option<i64> = conn
             .query_row(
-                "SELECT frn FROM tachyon_files
+                "SELECT frn FROM tachyon_files INDEXED BY tachyon_files_parent
                  WHERE volume_id = ?1 AND parent_frn = ?2 AND kind = 'dir' AND tachyon_fold(name) = ?3
                  LIMIT 1",
                 params![vol.id, cur, c],
@@ -180,7 +180,7 @@ fn collect(
     while let Some((frn, path)) = stack.pop() {
         let mut stmt = conn
             .prepare_cached(
-                "SELECT frn, name, kind, size, mtime, attrs FROM tachyon_files
+                "SELECT frn, name, kind, size, mtime, attrs FROM tachyon_files INDEXED BY tachyon_files_parent
                  WHERE volume_id = ?1 AND parent_frn = ?2",
             )
             .map_err(map_sqlite_err)?;

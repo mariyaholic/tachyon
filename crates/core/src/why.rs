@@ -103,7 +103,7 @@ fn find_entry(
     for c in comps {
         let row: Option<(i64, String, i64)> = conn
             .query_row(
-                "SELECT frn, kind, attrs FROM tachyon_files
+                "SELECT frn, kind, attrs FROM tachyon_files INDEXED BY tachyon_files_parent
                  WHERE volume_id = ?1 AND parent_frn = ?2 AND tachyon_fold(name) = ?3 LIMIT 1",
                 params![vol.id, cur, c],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
