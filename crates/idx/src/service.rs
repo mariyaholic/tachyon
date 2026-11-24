@@ -147,17 +147,19 @@ pub fn apply_service_action<M: ServiceManager>(
     now: i64,
 ) -> Result<()> {
     match action {
+        // The service manager did the work; the ledger note after it is best effort, so a busy
+        // database never turns a done install or remove into a reported failure.
         ServiceAction::Install => {
             mgr.install(bin_path)?;
             if let Some(c) = conn {
-                set_meta(c, "service_installed", "1")?;
-                record_event(c, now, None, "install", bin_path)?;
+                let _ = set_meta(c, "service_installed", "1")
+                    .and_then(|()| record_event(c, now, None, "install", bin_path));
             }
         }
         ServiceAction::Remove => {
             mgr.remove()?;
             if let Some(c) = conn {
-                set_meta(c, "service_installed", "0")?;
+                let _ = set_meta(c, "service_installed", "0");
             }
         }
         ServiceAction::Start => mgr.start()?,

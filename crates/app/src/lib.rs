@@ -416,12 +416,21 @@ fn dispatch(cli: Cli) -> Result<Exit> {
                 let mut mgr = tachyon_idx::service::WindowsScmManager {
                     home: Some(paths.home.clone()),
                 };
-                let conn = open_writer(&paths.db, cfg.busy_timeout_ms)?;
+                // The ledger note (`service_installed`, the install event) is optional. A running
+                // service holds the write lock while it indexes, and `service stop` must not wait
+                // for, or fail on, the lock of the very process it is stopping. Start and stop
+                // write nothing; install and remove write when the lock is free.
+                let conn = match act {
+                    ServiceAction::Install | ServiceAction::Remove => {
+                        open_writer(&paths.db, cfg.busy_timeout_ms).ok()
+                    }
+                    ServiceAction::Start | ServiceAction::Stop => None,
+                };
                 // The service host is `tachyon-idx.exe`, installed next to this binary.
                 let exe = std::env::current_exe()
                     .map(|p| p.with_file_name("tachyon-idx.exe").display().to_string())
                     .unwrap_or_else(|_| "tachyon-idx.exe".to_string());
-                apply_service_action(&mut mgr, act, &exe, Some(&conn), Utc::now().timestamp())?;
+                apply_service_action(&mut mgr, act, &exe, conn.as_ref(), Utc::now().timestamp())?;
                 println!("service {action} ok");
                 Ok(Exit::Ok)
             }

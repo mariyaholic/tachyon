@@ -139,7 +139,10 @@ jobs:
           "service db candidates:"
           Get-ChildItem -ErrorAction SilentlyContinue "C:\Windows\System32\config\systemprofile\AppData\Local\uika", $env:UIKA_HOME | Format-Table FullName, Length
           & $t service stop; "stop exit=$LASTEXITCODE"
-          Start-Sleep -Seconds 5
+          if ($LASTEXITCODE -ne 0) { $ok = $false }
+          $w = [Diagnostics.Stopwatch]::StartNew()
+          while ($w.Elapsed.TotalSeconds -lt 30 -and ((sc.exe query TachyonIdx | Out-String) -notmatch "STOPPED")) { Start-Sleep -Milliseconds 250 }
+          "stopped after seconds=$([math]::Round($w.Elapsed.TotalSeconds,1)) (SCM wait hint 15)"
           sc.exe query TachyonIdx
           $st = & $t status --json | ConvertFrom-Json
           "after stop indexer_running=$($st.indexer_running) (want False)"
