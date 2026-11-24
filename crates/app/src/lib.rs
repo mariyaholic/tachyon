@@ -591,14 +591,23 @@ fn resolve_target_path(db: &Path, busy_ms: u64, target: &str) -> Result<PathBuf>
 fn run_status(paths: &Paths, cfg: &Config, json: bool) -> Result<Exit> {
     let usn_avail = probe_volume_usn("C:\\");
     let doc = build_probe_doc(&paths.db, cfg.busy_timeout_ms, usn_avail);
-    let vols = if let Ok(conn) = open_readonly(&paths.db, cfg.busy_timeout_ms) {
-        list_volumes(&conn).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let conn = open_readonly(&paths.db, cfg.busy_timeout_ms).ok();
+    let vols = conn
+        .as_ref()
+        .map(|c| list_volumes(c).unwrap_or_default())
+        .unwrap_or_default();
+    let now = Utc::now().timestamp();
+    let indexer_running = conn
+        .as_ref()
+        .is_some_and(|c| tachyon_core::db::indexer_alive(c, now).unwrap_or(false));
+    let last_error = conn
+        .as_ref()
+        .and_then(|c| tachyon_core::db::last_error(c).ok().flatten());
     if json {
         let payload = serde_json::json!({
             "probe": doc,
+            "indexer_running": indexer_running,
+            "last_error": last_error.as_ref().map(|(at, d)| serde_json::json!({"at": at, "detail": d})),
             "volumes": vols.iter().map(|v| serde_json::json!({
                 "id": v.id,
                 "mount": v.mount,
@@ -613,9 +622,18 @@ fn run_status(paths: &Paths, cfg: &Config, json: bool) -> Result<Exit> {
         );
     } else {
         println!(
-            "tachyon: files={} stale={} usn_available={:?} hotkey={}",
-            doc.indexed_files, doc.stale, doc.modes.usn.available, cfg.hotkey
+            "tachyon: files={} stale={} usn_available={:?} hotkey={} indexer_running={}",
+            doc.indexed_files, doc.stale, doc.modes.usn.available, cfg.hotkey, indexer_running
         );
+        for v in &vols {
+            println!("  {} mode={} state={}", v.mount, v.mode, v.state);
+        }
+        if let Some((at, detail)) = &last_error {
+            let when = chrono::DateTime::from_timestamp(*at, 0)
+                .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .unwrap_or_default();
+            println!("  last error {when}: {detail}");
+        }
     }
     Ok(Exit::Ok)
 }

@@ -17,9 +17,28 @@ use tachyon_core::exit::Result;
 use tachyon_core::fold;
 use tachyon_core::paths::join_child_path;
 
+use crate::busy::retry_busy;
 use crate::usn::{UsnRecord, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 
 pub const LOAD_BATCH: usize = 512;
+
+static LOAD_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Waits until no other volume of this process is in its initial load, checking `stop` four
+/// times a second. `None` when stopped first.
+pub fn acquire_load_gate(stop: &dyn Fn() -> bool) -> Option<std::sync::MutexGuard<'static, ()>> {
+    loop {
+        match LOAD_GATE.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if stop() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
 /// Low 48 bits of an FRN are the MFT record number; record numbers below 24 are NTFS metafiles.
 const MFT_RECORD_MASK: i64 = 0x0000_FFFF_FFFF_FFFF;
 const FIRST_USER_RECORD: i64 = 24;
@@ -45,6 +64,8 @@ impl EnumSource for VecSource {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InitialReport {
+    /// `stop` was set before the load finished; the volume still has cursor 0.
+    pub cancelled: bool,
     pub enumerated: usize,
     pub indexed: usize,
     pub excluded_or_orphaned: usize,
@@ -74,22 +95,80 @@ pub fn initial_load(
     captured_next_usn: i64,
     now: i64,
 ) -> Result<InitialReport> {
+    initial_load_until(
+        conn,
+        target,
+        source,
+        excludes,
+        captured_next_usn,
+        now,
+        &|| false,
+    )
+}
+
+/// Page cache for the load's connection, in KiB (SQLite's negative `cache_size`). Phase B looks
+/// up every directory's children through the parent index and the FTS insert merges segments;
+/// with the 2 MiB resident cache both re-read the same pages from the file over and over. 32 MiB
+/// stays inside the indexer's 120 MB load budget and is dropped again when the load ends.
+const LOAD_CACHE_KIB: i64 = 32 * 1024;
+const RESIDENT_CACHE_KIB: i64 = 2 * 1024;
+
+/// [`initial_load`] that checks `stop` between batches and returns early with `cancelled` set.
+/// Every write transaction is retried while another connection holds the write lock (the size
+/// pass or another drive's load), so a busy database delays the load instead of failing it.
+/// A failed load starts again from nothing, so giving up here would cost a full re-read of the
+/// disk.
+pub fn initial_load_until(
+    conn: &mut Connection,
+    target: &LoadTarget<'_>,
+    source: &mut dyn EnumSource,
+    excludes: &Excludes,
+    captured_next_usn: i64,
+    now: i64,
+    stop: &dyn Fn() -> bool,
+) -> Result<InitialReport> {
+    set_cache(conn, LOAD_CACHE_KIB);
+    let out = load(conn, target, source, excludes, captured_next_usn, now, stop);
+    set_cache(conn, RESIDENT_CACHE_KIB);
+    out
+}
+
+fn set_cache(conn: &Connection, kib: i64) {
+    let _ = conn.execute_batch(&format!("PRAGMA cache_size = -{kib};"));
+}
+
+fn load(
+    conn: &mut Connection,
+    target: &LoadTarget<'_>,
+    source: &mut dyn EnumSource,
+    excludes: &Excludes,
+    captured_next_usn: i64,
+    now: i64,
+    stop: &dyn Fn() -> bool,
+) -> Result<InitialReport> {
     let vol = target.volume_id;
-    clear_leftovers(conn, vol)?;
+    retry_busy(stop, || clear_leftovers(conn, vol))?;
     // Every row this load writes has no size yet. Say so before the first row lands, so a size
     // filter reports `sizes_partial` during the load (a stale `complete` from an earlier
     // generation of the volume would hide it).
-    set_meta(conn, &crate::stat_pass::sizes_key(vol), "partial")?;
-    conn.execute(
-        "UPDATE tachyon_volumes SET state = 'indexing' WHERE id = ?1",
-        [vol],
-    )
-    .map_err(map_sqlite_err)?;
+    retry_busy(stop, || {
+        set_meta(conn, &crate::stat_pass::sizes_key(vol), "partial")?;
+        conn.execute(
+            "UPDATE tachyon_volumes SET state = 'indexing' WHERE id = ?1",
+            [vol],
+        )
+        .map_err(map_sqlite_err)?;
+        Ok(())
+    })?;
     let mut report = InitialReport::default();
 
     // Phase A
     let mut pending: Vec<UsnRecord> = Vec::new();
     while let Some(batch) = source.next_batch()? {
+        if stop() {
+            report.cancelled = true;
+            return Ok(report);
+        }
         for rec in batch {
             report.enumerated += 1;
             if rec.frn == target.root_frn || (rec.frn & MFT_RECORD_MASK) < FIRST_USER_RECORD {
@@ -97,13 +176,13 @@ pub fn initial_load(
             }
             pending.push(rec);
             if pending.len() >= LOAD_BATCH {
-                insert_raw(conn, vol, &pending)?;
+                retry_busy(stop, || insert_raw(conn, vol, &pending))?;
                 pending.clear();
             }
         }
     }
     if !pending.is_empty() {
-        insert_raw(conn, vol, &pending)?;
+        retry_busy(stop, || insert_raw(conn, vol, &pending))?;
     }
 
     // Phase B
@@ -111,6 +190,10 @@ pub fn initial_load(
     let mut stack: Vec<(i64, String, i64)> = vec![(target.root_frn, target.mount.to_string(), 0)];
     let mut fts_rows: Vec<(i64, String, String, i64)> = Vec::new(); // frn, name, path, depth
     while let Some((dir_frn, dir_path, dir_depth)) = stack.pop() {
+        if stop() {
+            report.cancelled = true;
+            return Ok(report);
+        }
         let children: Vec<(i64, String, String)> = {
             let mut stmt = conn
                 .prepare_cached(
@@ -140,37 +223,41 @@ pub fn initial_load(
             }
             fts_rows.push((frn, name, path, dir_depth + 1));
             if fts_rows.len() >= LOAD_BATCH {
-                flush_fts(conn, vol, &mut fts_rows)?;
+                retry_busy(stop, || flush_fts(conn, vol, &fts_rows))?;
+                fts_rows.clear();
                 report.indexed += LOAD_BATCH;
             }
         }
     }
     report.indexed += fts_rows.len();
-    flush_fts(conn, vol, &mut fts_rows)?;
+    retry_busy(stop, || flush_fts(conn, vol, &fts_rows))?;
+    fts_rows.clear();
 
-    let removed = conn
-        .execute(
+    report.excluded_or_orphaned = retry_busy(stop, || {
+        conn.execute(
             "DELETE FROM tachyon_files WHERE volume_id = ?1 AND depth = 0",
             [vol],
         )
-        .map_err(map_sqlite_err)?;
-    report.excluded_or_orphaned = removed;
+        .map_err(map_sqlite_err)
+    })?;
 
-    conn.execute(
-        "UPDATE tachyon_volumes SET state = 'idle', next_usn = ?2, indexed_at = ?3 WHERE id = ?1",
-        params![vol, captured_next_usn, now],
-    )
-    .map_err(map_sqlite_err)?;
-    record_event(
-        conn,
-        now,
-        Some(vol),
-        "initial_load",
-        &format!(
-            "enumerated {}, indexed {}, dropped {}",
-            report.enumerated, report.indexed, report.excluded_or_orphaned
-        ),
-    )?;
+    retry_busy(stop, || {
+        conn.execute(
+            "UPDATE tachyon_volumes SET state = 'idle', next_usn = ?2, indexed_at = ?3 WHERE id = ?1",
+            params![vol, captured_next_usn, now],
+        )
+        .map_err(map_sqlite_err)?;
+        record_event(
+            conn,
+            now,
+            Some(vol),
+            "initial_load",
+            &format!(
+                "enumerated {}, indexed {}, dropped {}",
+                report.enumerated, report.indexed, report.excluded_or_orphaned
+            ),
+        )
+    })?;
     Ok(report)
 }
 
@@ -189,10 +276,7 @@ fn clear_leftovers(conn: &mut Connection, vol: i64) -> Result<()> {
         return Ok(());
     }
     let tx = conn.transaction().map_err(map_sqlite_err)?;
-    tx.execute("DELETE FROM tachyon_fts WHERE volume_id = ?1", [vol])
-        .map_err(map_sqlite_err)?;
-    tx.execute("DELETE FROM tachyon_files WHERE volume_id = ?1", [vol])
-        .map_err(map_sqlite_err)?;
+    tachyon_core::db::wipe_volume_rows(&tx, vol)?;
     tx.commit().map_err(map_sqlite_err)
 }
 
@@ -224,11 +308,7 @@ fn insert_raw(conn: &mut Connection, vol: i64, recs: &[UsnRecord]) -> Result<()>
     tx.commit().map_err(map_sqlite_err)
 }
 
-fn flush_fts(
-    conn: &mut Connection,
-    vol: i64,
-    rows: &mut Vec<(i64, String, String, i64)>,
-) -> Result<()> {
+fn flush_fts(conn: &mut Connection, vol: i64, rows: &[(i64, String, String, i64)]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -256,15 +336,14 @@ fn flush_fts(
                 .map_err(map_sqlite_err)?;
         }
     }
-    tx.commit().map_err(map_sqlite_err)?;
-    rows.clear();
-    Ok(())
+    tx.commit().map_err(map_sqlite_err)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::usn::USN_REASON_FILE_CREATE;
+    use std::time::Duration;
     use tachyon_core::db::{get_volume, open_writer, upsert_volume};
 
     fn rec(frn: i64, parent: i64, dir: bool, name: &str) -> UsnRecord {
@@ -463,6 +542,52 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tachyon_fts", [], |r| r.get(0))
             .unwrap();
         assert_eq!((files, fts), (1_301, 1_301));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_load_waits_out_a_writer_that_holds_the_lock_past_the_busy_timeout() {
+        let (dir, mut conn, vol) = setup("busy");
+        // 2.5 s per hold against a 2 s busy timeout: without the retry the first batch fails.
+        let holder =
+            crate::busy::lock_holder(dir.join("sugu.sqlite"), 2, Duration::from_millis(2_500));
+        let batch: Vec<UsnRecord> = (0..600)
+            .map(|i| rec(100 + i, 5, false, &format!("f{i}.txt")))
+            .collect();
+        let mut src = VecSource(vec![batch]);
+        let r = initial_load(
+            &mut conn,
+            &target(vol),
+            &mut src,
+            &Excludes::default(),
+            10,
+            1,
+        )
+        .unwrap();
+        holder.join().unwrap();
+        assert_eq!((r.indexed, r.cancelled), (600, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stopped_load_returns_cancelled_without_a_cursor() {
+        let (dir, mut conn, vol) = setup("cancel");
+        let mut src = VecSource(vec![
+            vec![rec(120, 5, true, "a")],
+            vec![rec(121, 120, false, "b")],
+        ]);
+        let r = initial_load_until(
+            &mut conn,
+            &target(vol),
+            &mut src,
+            &Excludes::default(),
+            10,
+            1,
+            &|| true,
+        )
+        .unwrap();
+        assert!(r.cancelled);
+        assert_eq!(get_volume(&conn, vol).unwrap().unwrap().next_usn, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

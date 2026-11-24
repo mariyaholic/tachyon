@@ -187,13 +187,7 @@ pub fn mark_online(
         return Ok(Arrival::Resume);
     }
     let tx = conn.transaction().map_err(map_sqlite_err)?;
-    tx.execute("DELETE FROM tachyon_fts WHERE volume_id = ?1", [volume_id])
-        .map_err(map_sqlite_err)?;
-    tx.execute(
-        "DELETE FROM tachyon_files WHERE volume_id = ?1",
-        [volume_id],
-    )
-    .map_err(map_sqlite_err)?;
+    tachyon_core::db::wipe_volume_rows(&tx, volume_id)?;
     tx.execute(
         "UPDATE tachyon_volumes SET serial = ?2, next_usn = 0, journal_id = NULL,
            state = 'indexing', indexed_at = NULL WHERE id = ?1",

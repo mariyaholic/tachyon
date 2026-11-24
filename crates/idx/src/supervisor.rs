@@ -16,11 +16,14 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 
 use tachyon_core::config::Config;
-use tachyon_core::db::{list_volumes, open_writer, record_event, upsert_volume};
+use tachyon_core::db::{
+    list_volumes, open_writer, record_event, upsert_volume, write_heartbeat, HEARTBEAT_EVERY,
+};
 use tachyon_core::excludes::Excludes;
 use tachyon_core::exit::{Error, Result};
 use tachyon_core::fold;
 
+use crate::busy::{retry_busy, retry_busy_for};
 use crate::stat_pass::set_sizes_complete;
 use crate::usn_live::set_phase;
 use crate::volumes::{
@@ -41,6 +44,9 @@ pub const RESTART_BACKOFF: [Duration; 3] = [
 pub const HEALTHY_RUN: Duration = Duration::from_secs(10 * 60);
 /// Walk-mode volumes are rescanned this often (they have no journal).
 pub const WALK_RESCAN: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// A failed worker is restarted early on a refresh request at most once per this gap.
+pub const EARLY_RETRY_GAP: Duration = Duration::from_secs(10 * 60);
 
 /// A walk volume rescans early on a refresh request only when its last walk ended this long ago.
 pub const MIN_REFRESH_GAP: Duration = Duration::from_secs(60);
@@ -331,9 +337,16 @@ pub fn run_with_backoff(
     poll: Duration,
     backoff: &[Duration],
 ) -> Result<()> {
-    let mut conn = open_writer(db_path, cfg.busy_timeout_ms)?;
-    crate::migrate::ensure_fts_names(&mut conn)?;
-    crate::migrate::ensure_fts_keyed(&mut conn)?;
+    // Another writer (a `tachyon index` run, a long load from the last start that is still
+    // committing) can hold the lock for a while. Wait for it rather than end the service.
+    let halt = || stop.is_stopped();
+    let mut conn = retry_busy_for(STARTUP_WAIT, &halt, || {
+        let mut c = open_writer(db_path, cfg.busy_timeout_ms)?;
+        crate::migrate::ensure_fts_names(&mut c)?;
+        crate::migrate::ensure_fts_keyed(&mut c)?;
+        Ok(c)
+    })?;
+    beat(&conn, Utc::now().timestamp());
     let mut sup = Supervisor::new(worker);
     // Whatever ends the loop, workers are stopped and joined before `run` returns.
     let outcome = supervise(
@@ -347,7 +360,38 @@ pub fn run_with_backoff(
         backoff,
     );
     sup.shutdown(platform.as_ref());
+    // Readers stop treating the index as live at once instead of after HEARTBEAT_FRESH.
+    beat(&conn, 0);
+    if let Err(e) = &outcome {
+        let _ = record_event(
+            &conn,
+            Utc::now().timestamp(),
+            None,
+            "error",
+            &format!("indexer stopped: {e}"),
+        );
+    }
     outcome
+}
+
+/// How long the supervisor waits for the write lock at start before it gives up.
+pub const STARTUP_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// Writes the heartbeat, waiting a few seconds for the lock at most. A missed beat is harmless
+/// while the next one lands within HEARTBEAT_FRESH.
+fn beat(conn: &rusqlite::Connection, now: i64) {
+    let _ = retry_busy_for(Duration::from_secs(5), &|| false, || {
+        write_heartbeat(conn, now)
+    });
+}
+
+/// Runs a supervisor bookkeeping write. A database that stays busy past the retry window is
+/// logged and skipped: the drive workers keep running, and the write happens again on the next
+/// change. Ending the supervisor here would stop the service over a lock another writer holds.
+fn soft(what: &str, stop: &StopSignal, f: impl FnMut() -> Result<()>) {
+    if let Err(e) = retry_busy(&|| stop.is_stopped(), f) {
+        eprintln!("tachyon-idx: {what} skipped: {e}");
+    }
 }
 
 fn request_mtime(path: &Path) -> Option<std::time::SystemTime> {
@@ -367,24 +411,41 @@ fn supervise(
 ) -> Result<()> {
     let mut drives = platform.discover();
     let mut mask = platform.drive_mask();
-    reconcile_at_start(conn, &drives, mask)?;
+    soft("drive reconcile at start", stop, || {
+        reconcile_at_start(conn, &drives, mask)
+    });
     for entry in plan(&drives, &cfg.roots, cfg.walk_removable) {
         sup.start(entry);
     }
     let mut failures: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending: BTreeMap<String, Pending> = BTreeMap::new();
+    let mut early: BTreeMap<String, Instant> = BTreeMap::new();
     let request_file = tachyon_core::refresh::request_path(db_path);
     let mut seen_request = request_mtime(&request_file);
+    let mut last_beat = Instant::now();
 
     while !stop.wait(poll) {
+        if last_beat.elapsed() >= HEARTBEAT_EVERY {
+            last_beat = Instant::now();
+            beat(conn, Utc::now().timestamp());
+        }
         let req = request_mtime(&request_file);
         if req != seen_request {
             seen_request = req;
-            // A reader saw a stale answer: wake walk workers and retry failed ones now.
+            // A reader saw a stale answer: wake walk workers and retry failed ones now. A palette
+            // that keeps getting stale answers asks every 30 s, and a USN worker that failed
+            // during its load starts the load over, re-reading the whole drive. So each worker
+            // gets one early retry per EARLY_RETRY_GAP; otherwise its backoff stands.
             sup.poke_all();
             let now = Instant::now();
-            for p in pending.values_mut() {
-                p.due = p.due.min(now);
+            for (key, p) in pending.iter_mut() {
+                let allowed = early
+                    .get(key)
+                    .is_none_or(|t: &Instant| t.elapsed() >= EARLY_RETRY_GAP);
+                if allowed && p.due > now {
+                    p.due = now;
+                    early.insert(key.clone(), now);
+                }
             }
         }
         for r in sup.reap_detailed() {
@@ -411,7 +472,9 @@ fn supervise(
                 r.entry.mount,
                 pause.as_secs()
             );
-            record_worker_error(conn, &r.entry.mount, &reason)?;
+            soft("worker error record", stop, || {
+                record_worker_error(conn, &r.entry.mount, &reason)
+            });
             pending.insert(
                 key,
                 Pending {
@@ -448,11 +511,14 @@ fn supervise(
             pending.retain(|k, _| !k.starts_with(&prefix));
             failures.retain(|k, _| !k.starts_with(&prefix));
             sup.stop_drive(letter, platform);
-            for v in list_volumes(conn)? {
-                if drive_letter(&v.mount) == Some(letter) {
-                    mark_offline(conn, v.id, now)?;
+            soft("offline mark", stop, || {
+                for v in list_volumes(conn)? {
+                    if drive_letter(&v.mount) == Some(letter) {
+                        mark_offline(conn, v.id, now)?;
+                    }
                 }
-            }
+                Ok(())
+            });
         }
         if !arrived.is_empty() {
             drives = platform.discover();
@@ -461,11 +527,14 @@ fn supervise(
                     .iter()
                     .find(|d| drive_letter(&d.mount) == Some(*letter))
                     .map(|d| d.serial);
-                for v in list_volumes(conn)? {
-                    if drive_letter(&v.mount) == Some(*letter) {
-                        let _: Arrival = mark_online(conn, v.id, serial, now)?;
+                soft("online mark", stop, || {
+                    for v in list_volumes(conn)? {
+                        if drive_letter(&v.mount) == Some(*letter) {
+                            let _: Arrival = mark_online(conn, v.id, serial, now)?;
+                        }
                     }
-                }
+                    Ok(())
+                });
             }
             for entry in plan(&drives, &cfg.roots, cfg.walk_removable) {
                 if drive_letter(&entry.mount).is_some_and(|l| arrived.contains(&l)) {
@@ -606,6 +675,79 @@ fn run_usn(_db: &Path, _cfg: &Config, _entry: &PlanEntry, _stop: &StopSignal) ->
     Err(Error::Unsupported(
         "USN journal indexing requires Windows".to_string(),
     ))
+}
+
+/// Held for as long as this process supervises the index. Two supervisors on one machine (the
+/// service and a `tachyon-idx run` console, or two consoles) would each load every drive and fight
+/// over the write lock, so the second one refuses to start.
+pub struct IndexerLock {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: a mutex handle may be closed from any thread.
+unsafe impl Send for IndexerLock {}
+
+#[cfg(windows)]
+impl Drop for IndexerLock {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateMutexW and is closed once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Name of the machine-wide mutex. `Global\` reaches across sessions, so a console in a user
+/// session sees the service's.
+pub const INDEXER_MUTEX: &str = "Global\\TachyonIndexer";
+
+/// Claims the one-indexer-per-machine lock.
+#[cfg(windows)]
+pub fn lock_single_indexer() -> Result<IndexerLock> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    };
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = INDEXER_MUTEX
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `name` is NUL-terminated; default security, not initially owned.
+    let (h, err) = unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        (h, GetLastError())
+    };
+    let taken = || {
+        Error::Refused(
+            "another Tachyon indexer is already running (the TachyonIdx service or a `tachyon-idx run` console)"
+                .to_string(),
+        )
+    };
+    if h.is_null() {
+        // A mutex created by the LocalSystem service denies a user process.
+        return Err(if err == ERROR_ACCESS_DENIED {
+            taken()
+        } else {
+            Error::Io {
+                context: "create indexer mutex",
+                source: std::io::Error::from_raw_os_error(err as i32),
+            }
+        });
+    }
+    if err == ERROR_ALREADY_EXISTS {
+        // SAFETY: `h` is a live handle we own.
+        unsafe {
+            CloseHandle(h);
+        }
+        return Err(taken());
+    }
+    Ok(IndexerLock { handle: h })
+}
+
+#[cfg(not(windows))]
+pub fn lock_single_indexer() -> Result<IndexerLock> {
+    Ok(IndexerLock {})
 }
 
 /// Exclusion matcher for a config.
@@ -856,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn run_stops_workers_even_when_the_loop_fails() {
+    fn a_failing_bookkeeping_write_does_not_end_the_supervisor() {
         let dir = tmp("failrun");
         let db = dir.join("sugu.sqlite");
         let platform = Arc::new(Fake {
@@ -901,8 +1043,12 @@ mod tests {
             .unwrap();
         }
         platform.mask.store(0, Ordering::SeqCst);
+        // The offline marking fails; the supervisor logs it and keeps polling.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!t.is_finished(), "the supervisor outlived the failed write");
+        stop.stop();
         let res = t.join().unwrap();
-        assert!(res.is_err(), "the loop error is returned");
+        assert!(res.is_ok(), "{res:?}");
         assert_eq!(
             running.load(Ordering::SeqCst),
             0,

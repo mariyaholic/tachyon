@@ -433,3 +433,14 @@ silent, ambiguous or could not be followed as written.
   `OFL.txt` beside it) at the head of the proportional family. Segoe UI and Meiryo stay behind it
   for glyphs Archivo lacks, Japanese included.
 
+- **Indexer resilience (2026-11-24).** The status line read the service state alone, so a console
+  indexer showed as stopped and a dead one left drives at `indexing`. The supervisor now writes
+  `indexer.heartbeat` in `tachyon_meta` every 30 s (0 on a clean stop), and a heartbeat under 90 s
+  old counts as a running indexer whatever the service says. One indexer runs per machine (named
+  mutex `Global\TachyonIndexer`). `service install` also sets restart-on-failure. A drive without
+  a change journal gets one (32 MB, the Windows default) instead of failing on every restart. The
+  initial load runs one drive at a time with a 32 MiB page cache that drops back to 2 MiB when it
+  ends, and every write in it waits out a busy lock. A volume wipe drops and recreates
+  `tachyon_fts` when no other volume has rows, and otherwise deletes the volume's keyed rowid range.
+  The size pass runs in Windows background mode (low I/O priority). The enumeration is no longer
+  bounded by the captured USN.

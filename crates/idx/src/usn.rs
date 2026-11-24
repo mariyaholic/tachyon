@@ -151,13 +151,7 @@ pub fn reconcile_journal_id(
     }
 
     let tx = conn.transaction().map_err(map_sqlite_err)?;
-    tx.execute("DELETE FROM tachyon_fts WHERE volume_id = ?1", [volume_id])
-        .map_err(map_sqlite_err)?;
-    tx.execute(
-        "DELETE FROM tachyon_files WHERE volume_id = ?1",
-        [volume_id],
-    )
-    .map_err(map_sqlite_err)?;
+    tachyon_core::db::wipe_volume_rows(&tx, volume_id)?;
     tx.execute(
         "UPDATE tachyon_volumes
          SET journal_id = ?1, next_usn = 0, state = 'idle', indexed_at = ?2

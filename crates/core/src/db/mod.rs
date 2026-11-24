@@ -401,3 +401,169 @@ pub fn delete_usn_fts(conn: &Connection, volume_id: i64, frn: i64) -> Result<()>
         .map_err(map_sqlite_err)?;
     Ok(())
 }
+
+/// Removes every `tachyon_files` and `tachyon_fts` row of one volume. Call it inside the
+/// caller's transaction.
+///
+/// An FTS5 delete has to tokenize the stored name again to remove its index entries, so a
+/// row-by-row delete of a million-name volume takes minutes, holds the write lock for all of
+/// them and writes a WAL as large as the index. When no other volume has rows, the table is
+/// dropped and created again from its stored definition instead, which takes milliseconds. A
+/// USN volume that shares the table deletes its keyed rowid range; a walk volume (hashed rowids)
+/// falls back to the column scan.
+pub fn wipe_volume_rows(conn: &Connection, volume_id: i64) -> Result<()> {
+    let other: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM tachyon_files WHERE volume_id < ?1)
+                 OR EXISTS(SELECT 1 FROM tachyon_files WHERE volume_id > ?1)",
+            [volume_id],
+            |r| r.get(0),
+        )
+        .map_err(map_sqlite_err)?;
+    if !other {
+        let sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tachyon_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if let Some(sql) = sql {
+            conn.execute_batch("DROP TABLE tachyon_fts;")
+                .map_err(map_sqlite_err)?;
+            conn.execute_batch(&sql).map_err(map_sqlite_err)?;
+        }
+    } else {
+        let walk: bool = conn
+            .query_row(
+                "SELECT mode = 'walk' FROM tachyon_volumes WHERE id = ?1",
+                [volume_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .unwrap_or(false);
+        if walk || !fts_rows_keyed(conn)? {
+            conn.execute("DELETE FROM tachyon_fts WHERE volume_id = ?1", [volume_id])
+                .map_err(map_sqlite_err)?;
+        } else {
+            let lo = usn_fts_rowid(volume_id, 0);
+            conn.execute(
+                "DELETE FROM tachyon_fts WHERE rowid BETWEEN ?1 AND ?2",
+                params![lo, lo | FRN_INDEX_MASK],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+    }
+    conn.execute(
+        "DELETE FROM tachyon_files WHERE volume_id = ?1",
+        [volume_id],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+/// `tachyon_meta` key the running indexer refreshes with the current Unix time, whether it runs
+/// as the service or in a console (`tachyon-idx run`). `0` means it stopped cleanly.
+pub const HEARTBEAT_KEY: &str = "indexer.heartbeat";
+/// How often the indexer refreshes [`HEARTBEAT_KEY`].
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
+/// A heartbeat older than this means no indexer is running.
+pub const HEARTBEAT_FRESH: Duration = Duration::from_secs(90);
+
+pub fn write_heartbeat(conn: &Connection, now: i64) -> Result<()> {
+    set_meta(conn, HEARTBEAT_KEY, &now.to_string())
+}
+
+/// True when an indexer refreshed its heartbeat within [`HEARTBEAT_FRESH`] of `now`.
+pub fn indexer_alive(conn: &Connection, now: i64) -> Result<bool> {
+    let at = get_meta(conn, HEARTBEAT_KEY)?
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    Ok(at > 0 && now - at <= HEARTBEAT_FRESH.as_secs() as i64 && at <= now + 60)
+}
+
+/// Detail of the newest `error` event, if any.
+pub fn last_error(conn: &Connection) -> Result<Option<(i64, String)>> {
+    conn.query_row(
+        "SELECT at, detail FROM tachyon_events WHERE kind = 'error' ORDER BY at DESC, id DESC LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    fn db(label: &str) -> Connection {
+        let d = std::env::temp_dir().join(format!("tachyon-wipe-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        open_writer(&d.join("sugu.sqlite"), 2000).unwrap()
+    }
+
+    fn put(conn: &Connection, vol: i64, frn: i64, name: &str) {
+        conn.execute(
+            "INSERT INTO tachyon_files VALUES (?1, ?2, 5, ?3, 1, 'file', NULL, NULL, 0)",
+            params![vol, frn, name],
+        )
+        .unwrap();
+        put_usn_fts(conn, vol, frn, name, &format!(r"C:\{name}")).unwrap();
+    }
+
+    fn fts_hits(conn: &Connection, q: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM tachyon_fts WHERE tachyon_fts MATCH ?1",
+            [q],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn wiping_the_only_volume_leaves_a_working_empty_table() {
+        let c = db("only");
+        set_meta(&c, FTS_ROWID_FORM_KEY, FTS_ROWID_FORM).unwrap();
+        let v = upsert_volume(&c, r"C:\", None, "usn", Some(1), Some(5), "idle").unwrap();
+        put(&c, v, 100, "report.txt");
+        wipe_volume_rows(&c, v).unwrap();
+        assert_eq!(fts_hits(&c, "report"), 0);
+        put(&c, v, 101, "report-two.txt");
+        assert_eq!(
+            fts_hits(&c, "port"),
+            1,
+            "trigram table recreated with its tokenizer"
+        );
+    }
+
+    #[test]
+    fn wiping_one_volume_keeps_the_other() {
+        let c = db("two");
+        set_meta(&c, FTS_ROWID_FORM_KEY, FTS_ROWID_FORM).unwrap();
+        let a = upsert_volume(&c, r"C:\", None, "usn", Some(1), Some(5), "idle").unwrap();
+        let b = upsert_volume(&c, r"D:\", None, "usn", Some(2), Some(5), "idle").unwrap();
+        put(&c, a, 100, "alpha.txt");
+        put(&c, b, 100, "beta.txt");
+        wipe_volume_rows(&c, a).unwrap();
+        assert_eq!(fts_hits(&c, "alpha"), 0);
+        assert_eq!(fts_hits(&c, "beta"), 1);
+        let left: i64 = c
+            .query_row("SELECT COUNT(*) FROM tachyon_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn heartbeat_is_fresh_for_90_seconds_and_zero_means_stopped() {
+        let c = db("beat");
+        assert!(!indexer_alive(&c, 1_000).unwrap());
+        write_heartbeat(&c, 1_000).unwrap();
+        assert!(indexer_alive(&c, 1_060).unwrap());
+        assert!(!indexer_alive(&c, 1_091).unwrap());
+        write_heartbeat(&c, 0).unwrap();
+        assert!(!indexer_alive(&c, 1).unwrap());
+    }
+}

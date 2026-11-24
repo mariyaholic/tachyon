@@ -110,15 +110,22 @@ impl DirLister for FindLister {
     }
 }
 
-/// Lowers the calling thread's priority so the pass stays out of the way.
+/// Puts the calling thread in background mode so the pass stays out of the way. A lower CPU
+/// priority alone leaves its disk reads at normal I/O priority, and listing every directory of a
+/// drive is mostly disk reads; background mode lowers CPU, I/O and memory priority together, so
+/// the pass reads only while nothing else wants the disk.
 #[cfg(windows)]
 pub fn lower_thread_priority() {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        THREAD_PRIORITY_BELOW_NORMAL,
     };
-    // SAFETY: the pseudo handle of the current thread is always valid.
+    // SAFETY: the pseudo handle of the current thread is always valid. Background mode fails
+    // only when the thread is already in it; the plain priority is the fallback.
     unsafe {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        if SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) == 0 {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
     }
 }
 

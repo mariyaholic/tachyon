@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 use tachyon_core::access::{platform_filter, AccessCache, PlatformProbe};
 use tachyon_core::config::ConfigCache;
-use tachyon_core::db::{get_meta, list_volumes, open_readonly};
+use tachyon_core::db::{get_meta, indexer_alive, list_volumes, open_readonly};
 use tachyon_core::exit::Result;
 use tachyon_core::fold;
 use tachyon_core::paths::Paths;
@@ -137,6 +137,22 @@ fn plural(n: usize) -> &'static str {
 /// Derives the status from `tachyon_volumes`, the `volume.<id>.*` meta keys and the service
 /// state.
 pub fn derive_status(conn: &Connection, service: ServiceState) -> Result<IndexerStatus> {
+    derive_status_at(conn, service, chrono::Utc::now().timestamp())
+}
+
+/// [`derive_status`] at a given Unix time. A fresh indexer heartbeat counts as a running
+/// service: the indexer may run in a console (`tachyon-idx run`) while the service is stopped or
+/// not installed, and the line must then say what the index does, not what the service does.
+pub fn derive_status_at(
+    conn: &Connection,
+    service: ServiceState,
+    now: i64,
+) -> Result<IndexerStatus> {
+    let service = if indexer_alive(conn, now)? {
+        ServiceState::Running
+    } else {
+        service
+    };
     let vols = list_volumes(conn)?;
     let mut offline = 0;
     let mut catching = 0;
@@ -400,6 +416,7 @@ pub struct PaletteController {
     pub env: ProgramEnv,
     pub service: ServiceState,
     watch: Option<RefreshWatch>,
+    status_checked: Option<Instant>,
 }
 
 /// After a stale answer the palette asks the indexer to catch up and watches the index mark.
@@ -410,6 +427,9 @@ struct RefreshWatch {
     since: Instant,
     checked: Instant,
 }
+
+/// How often a visible palette reads the indexer status again.
+pub const STATUS_CHECK: Duration = Duration::from_secs(2);
 
 /// How often a visible palette reads the index mark while a refresh is pending.
 pub const REFRESH_CHECK: Duration = Duration::from_secs(1);
@@ -432,6 +452,7 @@ impl PaletteController {
             env,
             service: ServiceState::Unknown,
             watch: None,
+            status_checked: None,
         }
     }
 
@@ -457,6 +478,7 @@ impl PaletteController {
                 self.state.status = s;
             }
         }
+        self.status_checked = Some(Instant::now());
         self.state.reset_for_show();
         self.page = 0;
         self.watch = None;
@@ -464,6 +486,26 @@ impl PaletteController {
 
     fn now() -> i64 {
         chrono::Utc::now().timestamp()
+    }
+
+    /// Reads the status again when [`STATUS_CHECK`] has passed since the last read, so an open
+    /// palette follows the indexer (a load finishing, the service stopping) instead of keeping
+    /// the line it had when shown. Returns true when the line changed.
+    pub fn refresh_status_if_due(&mut self, service: impl FnOnce() -> ServiceState) -> bool {
+        if self
+            .status_checked
+            .is_some_and(|t| t.elapsed() < STATUS_CHECK)
+        {
+            return false;
+        }
+        self.status_checked = Some(Instant::now());
+        self.service = service();
+        let Some(Ok(s)) = self.conn.as_ref().map(|c| derive_status(c, self.service)) else {
+            return false;
+        };
+        let changed = s != self.state.status;
+        self.state.status = s;
+        changed
     }
 
     /// Runs the query for the current input (first page).
@@ -896,6 +938,29 @@ mod tests {
             .unwrap();
         let s = st(ServiceState::NotInstalled);
         assert_eq!(s.state, IndexerState::WalkOnly);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_live_heartbeat_overrides_a_stopped_service() {
+        let (dir, conn) = db("beat");
+        upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        let at = |svc, now| derive_status_at(&conn, svc, now).unwrap().state;
+        assert_eq!(at(ServiceState::Stopped, 1_000), IndexerState::Stopped);
+        tachyon_core::db::write_heartbeat(&conn, 1_000).unwrap();
+        assert_eq!(
+            at(ServiceState::Stopped, 1_030),
+            IndexerState::Live,
+            "a console indexer is running"
+        );
+        assert_eq!(at(ServiceState::NotInstalled, 1_030), IndexerState::Live);
+        assert_eq!(
+            at(ServiceState::Stopped, 1_200),
+            IndexerState::Stopped,
+            "the heartbeat went stale"
+        );
+        tachyon_core::db::write_heartbeat(&conn, 0).unwrap();
+        assert_eq!(at(ServiceState::Stopped, 1_001), IndexerState::Stopped);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

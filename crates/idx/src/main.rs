@@ -167,8 +167,11 @@ fn service_run(_db: &std::path::Path, _cfg: &Config) -> tachyon_core::exit::Resu
 /// Foreground supervisor. A second console signal is not handled; closing the console ends it.
 fn run_foreground(db: &std::path::Path, cfg: &Config) -> tachyon_core::exit::Result<()> {
     use std::sync::Arc;
-    use tachyon_idx::supervisor::{default_worker, run, RealPlatform, StopSignal, DRIVE_POLL};
+    use tachyon_idx::supervisor::{
+        default_worker, lock_single_indexer, run, RealPlatform, StopSignal, DRIVE_POLL,
+    };
 
+    let _lock = lock_single_indexer()?;
     let stop = StopSignal::new();
     let worker = default_worker(db, cfg);
     run(db, cfg, Arc::new(RealPlatform), worker, &stop, DRIVE_POLL)

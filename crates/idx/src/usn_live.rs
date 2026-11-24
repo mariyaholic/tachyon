@@ -26,6 +26,15 @@ use crate::usn::{
 pub const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00f4;
 pub const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00bb;
 pub const FSCTL_ENUM_USN_DATA: u32 = 0x0009_00b3;
+pub const FSCTL_CREATE_USN_JOURNAL: u32 = 0x0009_00e7;
+/// `ERROR_JOURNAL_NOT_ACTIVE`: the volume is NTFS but has no change journal yet. Secondary
+/// drives often start this way; Windows creates the system drive's journal itself.
+pub const ERROR_JOURNAL_NOT_ACTIVE: u32 = 1179;
+/// `ERROR_JOURNAL_DELETE_IN_PROGRESS`.
+pub const ERROR_JOURNAL_DELETE_IN_PROGRESS: u32 = 1178;
+/// Size of a journal Tachyon creates: Windows' own default for a system drive.
+pub const NEW_JOURNAL_MAX: u64 = 32 << 20;
+pub const NEW_JOURNAL_DELTA: u64 = 8 << 20;
 
 /// Records per transaction in the live loop.
 pub const LIVE_BATCH: usize = 512;
@@ -77,6 +86,14 @@ pub fn read_request(start_usn: i64, reason_mask: u32, journal_id: i64) -> [u8; 4
     // ReturnOnlyOnClose = 0 (bytes 12..16), Timeout = 0 (16..24)
     b[24..32].copy_from_slice(&1u64.to_le_bytes()); // BytesToWaitFor
     b[32..40].copy_from_slice(&journal_id.to_le_bytes());
+    b
+}
+
+/// `CREATE_USN_JOURNAL_DATA`.
+pub fn create_request(max_size: u64, delta: u64) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0..8].copy_from_slice(&max_size.to_le_bytes());
+    b[8..16].copy_from_slice(&delta.to_le_bytes());
     b
 }
 
@@ -141,13 +158,7 @@ pub fn rebuild_after_wrap(
     now: i64,
 ) -> Result<()> {
     let tx = conn.transaction().map_err(map_sqlite_err)?;
-    tx.execute("DELETE FROM tachyon_fts WHERE volume_id = ?1", [volume_id])
-        .map_err(map_sqlite_err)?;
-    tx.execute(
-        "DELETE FROM tachyon_files WHERE volume_id = ?1",
-        [volume_id],
-    )
-    .map_err(map_sqlite_err)?;
+    tachyon_core::db::wipe_volume_rows(&tx, volume_id)?;
     tx.execute(
         "UPDATE tachyon_volumes SET journal_id = ?2, next_usn = 0, state = 'indexing' WHERE id = ?1",
         params![volume_id, live.journal_id],
@@ -323,6 +334,7 @@ pub mod win {
     use crate::initial::EnumSource;
 
     const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
 
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
@@ -353,13 +365,17 @@ pub mod win {
     /// Opens `\\.\X:` for journal access. Access denied maps to `Refused`: the volume then
     /// indexes in walk mode only.
     pub fn open_volume(mount: &str) -> Result<Handle> {
+        open_volume_with(mount, GENERIC_READ)
+    }
+
+    fn open_volume_with(mount: &str, access: u32) -> Result<Handle> {
         let drive = mount.trim_end_matches(['\\', '/']);
         let path = wide(std::ffi::OsStr::new(&format!(r"\\.\{drive}")));
         // SAFETY: `path` is NUL-terminated.
         let h = unsafe {
             CreateFileW(
                 path.as_ptr(),
-                GENERIC_READ,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 null_mut(),
                 OPEN_EXISTING,
@@ -449,16 +465,59 @@ pub mod win {
         }
     }
 
-    pub fn query_journal(h: &Handle) -> Result<JournalInfo> {
-        let mut out = [0u8; 80];
+    /// Queries the journal, creating it first when the volume has none.
+    pub fn query_or_create_journal(h: &Handle, mount: &str) -> Result<JournalInfo> {
+        for attempt in 0..30 {
+            match query_raw(h) {
+                Err(ERROR_JOURNAL_NOT_ACTIVE) if attempt == 0 => create_journal(mount)?,
+                // A journal being deleted (`fsutil usn deletejournal`) cannot be created or read
+                // until the delete ends.
+                Err(ERROR_JOURNAL_NOT_ACTIVE | ERROR_JOURNAL_DELETE_IN_PROGRESS) => {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                other => return journal_result(other),
+            }
+        }
+        journal_result(query_raw(h))
+    }
+
+    fn create_journal(mount: &str) -> Result<()> {
+        let h = open_volume_with(mount, GENERIC_READ | GENERIC_WRITE)?;
+        let req = create_request(NEW_JOURNAL_MAX, NEW_JOURNAL_DELTA);
         match ioctl(
+            &h,
+            FSCTL_CREATE_USN_JOURNAL,
+            &req,
+            &mut [],
+            "create USN journal",
+        ) {
+            Ok(_) | Err(ERROR_JOURNAL_DELETE_IN_PROGRESS) => Ok(()),
+            Err(code) => Err(Error::Io {
+                context: "FSCTL_CREATE_USN_JOURNAL",
+                source: std::io::Error::from_raw_os_error(code as i32),
+            }),
+        }
+    }
+
+    fn query_raw(h: &Handle) -> std::result::Result<JournalInfo, u32> {
+        let mut out = [0u8; 80];
+        let n = ioctl(
             h,
             FSCTL_QUERY_USN_JOURNAL,
             &[],
             &mut out,
             "query USN journal",
-        ) {
-            Ok(n) => parse_journal_data(&out[..n as usize]),
+        )?;
+        parse_journal_data(&out[..n as usize]).map_err(|_| 13) // ERROR_INVALID_DATA
+    }
+
+    pub fn query_journal(h: &Handle) -> Result<JournalInfo> {
+        journal_result(query_raw(h))
+    }
+
+    fn journal_result(r: std::result::Result<JournalInfo, u32>) -> Result<JournalInfo> {
+        match r {
+            Ok(info) => Ok(info),
             // ERROR_INVALID_FUNCTION (FAT, exFAT, network shares) and ERROR_NOT_SUPPORTED: this
             // volume has no change journal. That is a refusal (exit 4, use walk mode), not an
             // I/O failure.
@@ -575,7 +634,7 @@ pub fn run_usn_volume(
     stop: &crate::supervisor::StopSignal,
     once: bool,
 ) -> Result<()> {
-    use crate::initial::{initial_load, LoadTarget};
+    use crate::initial::{initial_load_until, LoadTarget};
     use crate::stat_pass::{fill_sizes, lower_thread_priority, sizes_key, FindLister};
     use crate::supervisor::{excludes_of, WALK_RESCAN};
     use crate::volumes::{Mode, PlanEntry};
@@ -583,20 +642,27 @@ pub fn run_usn_volume(
     use tachyon_core::db::{get_meta, get_volume, open_writer, upsert_volume};
 
     let now = || chrono::Utc::now().timestamp();
-    let mut conn = open_writer(db, cfg.busy_timeout_ms)?;
-    let handle = match win::open_volume(&entry.mount) {
-        Ok(h) => h,
+    let halt = || stop.is_stopped();
+    let mut conn = retry_busy(&halt, || open_writer(db, cfg.busy_timeout_ms))?;
+    // Access denied on the volume, or a volume with no change journal support: index it by
+    // walking its folders instead of failing and restarting forever.
+    let journal = win::open_volume(&entry.mount)
+        .and_then(|h| win::query_or_create_journal(&h, &entry.mount).map(|info| (h, info)));
+    let (handle, info) = match journal {
+        Ok(pair) => pair,
         Err(Error::Refused(msg)) => {
-            let vol = upsert_volume(
-                &conn,
-                &entry.mount,
-                entry.serial.map(i64::from),
-                "walk",
-                None,
-                Some(1),
-                "indexing",
-            )?;
-            record_event(&conn, now(), Some(vol), "walk_only", &msg)?;
+            retry_busy(&halt, || {
+                let vol = upsert_volume(
+                    &conn,
+                    &entry.mount,
+                    entry.serial.map(i64::from),
+                    "walk",
+                    None,
+                    Some(1),
+                    "indexing",
+                )?;
+                record_event(&conn, now(), Some(vol), "walk_only", &msg)
+            })?;
             let walk = PlanEntry {
                 mode: Mode::Walk,
                 ..entry.clone()
@@ -605,28 +671,33 @@ pub fn run_usn_volume(
         }
         Err(e) => return Err(e),
     };
-    let info = win::query_journal(&handle)?;
     let root = win::root_frn(&entry.mount)?;
-    let vol = upsert_volume(
-        &conn,
-        &entry.mount,
-        entry.serial.map(i64::from),
-        "usn",
-        None,
-        Some(root),
-        "indexing",
-    )?;
-    adopt_journal_id(&conn, vol, info.journal_id)?;
+    // A resumed volume keeps state `idle` until the pump writes; only a load says `indexing`.
+    let vol = retry_busy(&halt, || {
+        let vol = upsert_volume(
+            &conn,
+            &entry.mount,
+            entry.serial.map(i64::from),
+            "usn",
+            None,
+            Some(root),
+            "idle",
+        )?;
+        adopt_journal_id(&conn, vol, info.journal_id)?;
+        Ok(vol)
+    })?;
     let row = get_volume(&conn, vol)?
         .ok_or_else(|| Error::NotFound(format!("volume row {vol} vanished")))?;
     let mut resume = decide_resume(row.journal_id, row.next_usn, &info);
     match resume {
         Resume::IdChanged => {
-            crate::usn::reconcile_journal_id(&mut conn, vol, info.journal_id, now())?;
+            retry_busy(&halt, || {
+                crate::usn::reconcile_journal_id(&mut conn, vol, info.journal_id, now())
+            })?;
             resume = Resume::Fresh;
         }
         Resume::Wrapped => {
-            rebuild_after_wrap(&mut conn, vol, &info, now())?;
+            retry_busy(&halt, || rebuild_after_wrap(&mut conn, vol, &info, now()))?;
             resume = Resume::Fresh;
         }
         _ => {}
@@ -645,15 +716,42 @@ pub fn run_usn_volume(
     std::thread::scope(|scope| -> Result<()> {
         let _stop_sizes = StopOnDrop(&size_stop);
         let start = if resume == Resume::Fresh {
-            set_phase(&conn, vol, "initial")?;
+            retry_busy(&halt, || {
+                set_phase(&conn, vol, "initial")?;
+                conn.execute(
+                    "UPDATE tachyon_volumes SET state = 'indexing' WHERE id = ?1",
+                    [vol],
+                )
+                .map_err(map_sqlite_err)?;
+                Ok(())
+            })?;
+            // One drive loads at a time: two loads would fight over the disk heads and the
+            // single SQLite write lock, and both would take longer than running in turn.
+            let Some(_gate) = crate::initial::acquire_load_gate(&halt) else {
+                return Ok(());
+            };
             let captured = info.next_usn;
-            let mut src = win::EnumData::new(&handle, captured);
+            // Enumerate every record. Bounding by `captured` would skip files whose last change
+            // came after it, and the journal replay only brings back the ones whose change
+            // reason is in REASON_MASK.
+            let mut src = win::EnumData::new(&handle, i64::MAX);
             let target = LoadTarget {
                 volume_id: vol,
                 mount,
                 root_frn: root,
             };
-            initial_load(&mut conn, &target, &mut src, &excludes, captured, now())?;
+            let report = initial_load_until(
+                &mut conn,
+                &target,
+                &mut src,
+                &excludes,
+                captured,
+                now(),
+                &halt,
+            )?;
+            if report.cancelled {
+                return Ok(());
+            }
             captured
         } else {
             row.next_usn
@@ -676,7 +774,7 @@ pub fn run_usn_volume(
         }
 
         let live_at = win::query_journal(&handle)?.next_usn;
-        set_phase(&conn, vol, "catchup")?;
+        retry_busy(&halt, || set_phase(&conn, vol, "catchup"))?;
         let mut src = win::ReadJournal::new(&handle, info.journal_id);
         let target = LiveVolume {
             volume_id: vol,

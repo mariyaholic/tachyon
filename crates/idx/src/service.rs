@@ -200,7 +200,19 @@ impl ServiceManager for WindowsScmManager {
             &service_command_line(bin_path, self.home.as_deref()),
             "start=",
             "auto",
-        ])
+        ])?;
+        // Restart after a crash or a failed start: 5 s, 30 s, then every 60 s; the count resets
+        // after a day without failures. `failureflag` also applies the actions when the service
+        // stops itself with a non-zero exit code (a supervisor that ended with an error).
+        run_sc(&[
+            "failure",
+            SERVICE_NAME,
+            "reset=",
+            "86400",
+            "actions=",
+            "restart/5000/restart/30000/restart/60000",
+        ])?;
+        run_sc(&["failureflag", SERVICE_NAME, "1"])
     }
 
     fn remove(&mut self) -> Result<()> {
@@ -276,7 +288,9 @@ mod host {
     use tachyon_core::exit::{Error, Result};
 
     use super::SERVICE_NAME;
-    use crate::supervisor::{default_worker, run, RealPlatform, StopSignal, DRIVE_POLL};
+    use crate::supervisor::{
+        default_worker, lock_single_indexer, run, RealPlatform, StopSignal, DRIVE_POLL,
+    };
 
     const NO_ERROR: u32 = 0;
     /// `dwWin32ExitCode` that says the failure code is in `dwServiceSpecificExitCode`.
@@ -371,6 +385,13 @@ mod host {
         };
         let (db, cfg, stop2) = (db.clone(), cfg.clone(), Arc::clone(&stop));
         let worker = std::thread::spawn(move || {
+            let _lock = match lock_single_indexer() {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("tachyon-idx: {e}");
+                    return false;
+                }
+            };
             let w = default_worker(&db, &cfg);
             let res = run(&db, &cfg, Arc::new(RealPlatform), w, &stop2, DRIVE_POLL);
             if let Err(e) = &res {

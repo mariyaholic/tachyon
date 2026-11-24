@@ -34,6 +34,14 @@
 - Verify: motion unit tests; Wine run shows intermediate selection positions over about three 60 fps frames per key press
 - Blockers: none
 
+### indexer-stall (open)
+- From→To: claude.tower → claude.tower
+- Done: owner report 2026-11-24 (status says the service is stopped while drives say indexing, heavy disk reads, no live updates). Causes found by reading: the bulk load and the supervisor gave up on a write lock held past the 2 s busy timeout, and one such error ended the service; each restart wiped the volume's FTS rows one by one (re-tokenizing every name) and re-read the whole drive; palette refresh requests cut the 300 s restart backoff to 30 s; the size pass read every directory at normal I/O priority. Fixed: busy retry around every load and setup write, supervisor bookkeeping errors logged instead of fatal, fast volume wipe (`db::wipe_volume_rows`), one load at a time, 32 MiB cache during the load, stop checks inside the load, a missing change journal is created, full MFT enumeration, background I/O for the size pass, one early retry per worker per 10 min, one indexer per machine (`Global\TachyonIndexer`), service restart on failure, indexer heartbeat read by the palette and `--status`, status refresh every 2 s while the palette is open
+- Next: owner runs the new build on Windows and reports `tachyon --status` (it now prints the last error); confirm the load finishes and a created file appears within a second
+- Files: crates/core/src/db/mod.rs, crates/idx/src/{initial,usn_live,usn,volumes,supervisor,service,stat_pass,main}.rs, crates/app/src/{palette,lib}.rs, crates/app/src/window/mod.rs
+- Verify: `cargo test --workspace`; new tests for the busy-tolerant load, cancelled load, volume wipe and heartbeat status
+- Blockers: no Windows machine here; USN paths are type-checked for the Windows target only
+
 ## Verification
 - Linux gate: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; the same with `--target x86_64-pc-windows-gnu`; `cargo test --workspace`
 - Windows binaries under Wine: `scripts/wine-check.sh` (needs wine64, mingw, the gnu target). Expected: everything passes except the two junction tests (Wine's `mklink /J` creates nothing)

@@ -168,6 +168,9 @@ impl eframe::App for PaletteApp {
         if self.ctl.refresh_pending() {
             ctx.request_repaint_after(crate::palette::REFRESH_CHECK);
         }
+        self.ctl
+            .refresh_status_if_due(tachyon_idx::service::query_service_state);
+        ctx.request_repaint_after(crate::palette::STATUS_CHECK);
         ui::draw(
             ctx,
             &mut self.ctl,
