@@ -330,8 +330,10 @@ mod tests {
             "fWide"
         );
         let units: Vec<u16> = b[20..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         let expect: Vec<u16> = r"C:\a.txt"
             .encode_utf16()
