@@ -64,6 +64,7 @@ jobs:
           & $t query zzqqxxnomatch | Out-Null
           "no-match exit=$LASTEXITCODE (want 7)"
           if ($LASTEXITCODE -ne 7) { exit 1 }
+          exit 0
 
       - name: smoke - live journal (create, rename, delete)
         continue-on-error: true
@@ -105,8 +106,10 @@ jobs:
           cargo build --release -p tachyon --target-dir $env:RUNNER_TEMP\old-target
           Pop-Location
           $old = "$env:RUNNER_TEMP\old-target\release\tachyon.exe"
-          $s = Measure-Command { & $old index --volume C | Out-Host }
-          "old build index seconds=$([math]::Round($s.TotalSeconds,1))"
+          # That build refuses the journal on the runner (its volume probe reads "unknown"). The
+          # conversion does not depend on the journal, so a walk index gives it real rows.
+          $s = Measure-Command { & $old index --walk C:\Windows\System32 | Out-Host }
+          "old build index exit=$LASTEXITCODE seconds=$([math]::Round($s.TotalSeconds,1))"
           New-Item -ItemType Directory -Force $env:RUNNER_TEMP\tiny | Out-Null
           Set-Content $env:RUNNER_TEMP\tiny\a.txt "x"
           $c = Measure-Command { & target\release\tachyon.exe index --walk $env:RUNNER_TEMP\tiny | Out-Host }
@@ -114,6 +117,8 @@ jobs:
           $c2 = Measure-Command { & target\release\tachyon.exe index --walk $env:RUNNER_TEMP\tiny | Out-Host }
           "second start seconds=$([math]::Round($c2.TotalSeconds,1)) (conversion is a no-op)"
           & target\release\tachyon.exe query notepad.exe | Select-Object -First 3
+          "query after conversion exit=$LASTEXITCODE (want 0)"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           exit 0
 
       - name: smoke - service install, start, stop, remove
