@@ -192,8 +192,21 @@ jobs:
             [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
             [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
             [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+            public delegate bool EnumProc(IntPtr h, IntPtr p);
+            [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr p);
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+            public static System.Collections.Generic.List<string> Of(uint want) {
+              var found = new System.Collections.Generic.List<string>();
+              EnumWindows((h, p) => { uint pid; GetWindowThreadProcessId(h, out pid);
+                if (pid == want) { var sb = new System.Text.StringBuilder(256); GetWindowText(h, sb, 256);
+                  found.Add("'" + sb + "' visible=" + IsWindowVisible(h)); } return true; }, IntPtr.Zero);
+              return found;
+            }
           }
           "@
+            "windows of the palette process: $([W]::Of([uint32]$p.Id) -join '; ')"
+            "session=$((Get-Process -Id $p.Id).SessionId) interactive=$([Environment]::UserInteractive)"
             $h = [W]::FindWindow($null, "Tachyon palette")
             "window found=$($h -ne [IntPtr]::Zero) visible-at-start=$([W]::IsWindowVisible($h)) (want hidden)"
             # Ctrl+Alt+Space

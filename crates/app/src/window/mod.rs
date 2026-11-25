@@ -154,6 +154,18 @@ fn launch(
                 config.config.theme_family,
                 config.config.theme,
             );
+            // One line on stderr names the renderer, so a report from a machine where the window
+            // misbehaves says which path drew it.
+            match &cc.wgpu_render_state {
+                Some(rs) => {
+                    let info = rs.adapter.get_info();
+                    eprintln!(
+                        "tachyon: renderer {:?} on {} ({:?})",
+                        info.backend, info.name, info.device_type
+                    );
+                }
+                None => eprintln!("tachyon: renderer OpenGL"),
+            }
             let label = binding.label.clone();
             let hotkey_thread =
                 hotkey_thread::spawn(binding, tx, Arc::clone(&rebind), cc.egui_ctx.clone());
