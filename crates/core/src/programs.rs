@@ -19,6 +19,16 @@ pub const PROGRAM_EXTS: [&str; 5] = ["lnk", "exe", "appref-ms", "bat", "cmd"];
 /// Hard cap on program rows loaded per show.
 pub const MAX_PROGRAMS: usize = 5_000;
 
+// Without ANALYZE statistics SQLite plans `volume_id = ? AND parent_frn = ?` on the primary key,
+// which matches volume_id alone and scans the whole volume per folder. On a 1.6M-name C: drive the
+// Start Menu walk then held the UI thread for minutes, so both lookups name the parent index.
+const FIND_DIR_SQL: &str = "SELECT frn FROM tachyon_files INDEXED BY tachyon_files_parent
+     WHERE volume_id = ?1 AND parent_frn = ?2 AND kind = 'dir' AND tachyon_fold(name) = ?3
+     LIMIT 1";
+const CHILDREN_SQL: &str =
+    "SELECT frn, name, kind, size, mtime, attrs FROM tachyon_files INDEXED BY tachyon_files_parent
+     WHERE volume_id = ?1 AND parent_frn = ?2";
+
 /// Environment inputs for [`roots`].
 #[derive(Debug, Clone, Default)]
 pub struct ProgramEnv {
@@ -151,13 +161,7 @@ fn find_dir(conn: &Connection, vol: &VolumeRow, comps: &[String]) -> Result<Opti
     let mut cur = vol.root_frn.unwrap_or(0);
     for c in comps {
         let next: Option<i64> = conn
-            .query_row(
-                "SELECT frn FROM tachyon_files
-                 WHERE volume_id = ?1 AND parent_frn = ?2 AND kind = 'dir' AND tachyon_fold(name) = ?3
-                 LIMIT 1",
-                params![vol.id, cur, c],
-                |r| r.get(0),
-            )
+            .query_row(FIND_DIR_SQL, params![vol.id, cur, c], |r| r.get(0))
             .optional()
             .map_err(map_sqlite_err)?;
         match next {
@@ -178,12 +182,7 @@ fn collect(
 ) -> Result<()> {
     let mut stack = vec![(dir_frn, dir_path.to_string())];
     while let Some((frn, path)) = stack.pop() {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT frn, name, kind, size, mtime, attrs FROM tachyon_files
-                 WHERE volume_id = ?1 AND parent_frn = ?2",
-            )
-            .map_err(map_sqlite_err)?;
+        let mut stmt = conn.prepare_cached(CHILDREN_SQL).map_err(map_sqlite_err)?;
         let rows = stmt
             .query_map(params![vol.id, frn], |r| {
                 Ok((
@@ -279,5 +278,29 @@ mod tests {
         assert!(is_program("c:/tools/run.cmd", &r));
         assert!(has_program_ext("x.appref-ms"));
         assert!(!has_program_ext("exe"));
+    }
+
+    #[test]
+    fn child_lookups_use_the_parent_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrations::migrate_0001(&conn).unwrap();
+        fold::register(&conn).unwrap();
+        let plan_of = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map(args, |r| r.get(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        for (sql, plan) in [
+            (FIND_DIR_SQL, plan_of(FIND_DIR_SQL, params![1, 5, "x"])),
+            (CHILDREN_SQL, plan_of(CHILDREN_SQL, params![1, 5])),
+        ] {
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("tachyon_files_parent")),
+                "{sql} planned as {plan:?}"
+            );
+        }
     }
 }

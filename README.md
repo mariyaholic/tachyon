@@ -19,7 +19,7 @@ The installer defaults to `%LOCALAPPDATA%\Programs\Tachyon` for a per-user
 install, or `C:\Program Files\Tachyon` when installing for all users with the
 optional NTFS change-journal service.
 
-To upgrade to v1.2.0, run the new setup EXE. Setup closes Tachyon, stops the
+To upgrade to v1.2.1, run the new setup EXE. Setup closes Tachyon, stops the
 indexer service if installed, and replaces the binaries in place. It keeps your
 configuration and index, then relaunches Tachyon if you leave **Launch Tachyon**
 selected.

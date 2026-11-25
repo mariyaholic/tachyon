@@ -231,8 +231,8 @@ fn delete_subtree(tx: &Transaction<'_>, volume_id: i64, frn: i64) -> Result<()> 
                 "WITH RECURSIVE sub(frn) AS (
                    SELECT ?2
                    UNION ALL
-                   SELECT f.frn FROM tachyon_files f
-                   JOIN sub s ON f.parent_frn = s.frn
+                   SELECT f.frn FROM sub s
+                   JOIN tachyon_files f INDEXED BY tachyon_files_parent ON f.parent_frn = s.frn
                    WHERE f.volume_id = ?1
                  )
                  SELECT frn FROM sub",
@@ -397,10 +397,11 @@ pub fn apply_usn_batch_with(
             let mut stmt = tx
                 .prepare(
                     "WITH RECURSIVE sub(frn, lvl) AS (
-                       SELECT frn, 1 FROM tachyon_files WHERE volume_id = ?1 AND parent_frn = ?2
+                       SELECT frn, 1 FROM tachyon_files INDEXED BY tachyon_files_parent
+                       WHERE volume_id = ?1 AND parent_frn = ?2
                        UNION ALL
-                       SELECT f.frn, s.lvl + 1 FROM tachyon_files f
-                       JOIN sub s ON f.parent_frn = s.frn
+                       SELECT f.frn, s.lvl + 1 FROM sub s
+                       JOIN tachyon_files f INDEXED BY tachyon_files_parent ON f.parent_frn = s.frn
                        WHERE f.volume_id = ?1
                      )
                      SELECT f.frn, f.name, s.lvl
