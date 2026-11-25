@@ -207,8 +207,9 @@ jobs:
           "@
             "windows of the palette process: $([W]::Of([uint32]$p.Id) -join '; ')"
             "session=$((Get-Process -Id $p.Id).SessionId) interactive=$([Environment]::UserInteractive)"
-            $h = [W]::FindWindow($null, "Tachyon palette")
-            "window found=$($h -ne [IntPtr]::Zero) visible-at-start=$([W]::IsWindowVisible($h)) (want hidden)"
+            # PowerShell turns $null into "" for a string parameter; FindWindow needs a real null class.
+            $h = [W]::FindWindow([NullString]::Value, "Tachyon palette")
+            "window found=$($h -ne [IntPtr]::Zero) visible-at-start=$([W]::IsWindowVisible($h)) (launched without --background, so want True)"
             # Ctrl+Alt+Space
             [W]::keybd_event(0x11,0,0,[UIntPtr]::Zero); [W]::keybd_event(0x12,0,0,[UIntPtr]::Zero)
             [W]::keybd_event(0x20,0,0,[UIntPtr]::Zero); [W]::keybd_event(0x20,0,2,[UIntPtr]::Zero)
