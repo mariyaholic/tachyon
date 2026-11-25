@@ -161,7 +161,7 @@ pub fn fill_sizes(
         let children: Vec<(i64, String, String)> = {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT frn, name, kind FROM tachyon_files
+                    "SELECT frn, name, kind FROM tachyon_files INDEXED BY tachyon_files_parent
                      WHERE volume_id = ?1 AND parent_frn = ?2",
                 )
                 .map_err(map_sqlite_err)?;
