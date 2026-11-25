@@ -19,8 +19,8 @@ use crate::stat_pass::{refresh_sizes_until, DirLister};
 use crate::usn::{
     apply_usn_batch_with, parse_usn_records, BatchOptions, SubtreeWalk, UsnRecord,
     USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION,
-    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME,
-    USN_REASON_RENAME_OLD_NAME,
+    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE,
+    USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
 };
 
 pub const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00f4;
@@ -49,6 +49,7 @@ pub const REASON_MASK: u32 = USN_REASON_FILE_CREATE
     | USN_REASON_DATA_OVERWRITE
     | USN_REASON_DATA_EXTEND
     | USN_REASON_DATA_TRUNCATION
+    | USN_REASON_HARD_LINK_CHANGE
     | 0x0000_8000; // USN_REASON_BASIC_INFO_CHANGE (attributes such as hidden)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +227,8 @@ pub struct PumpReport {
     pub records: usize,
     pub sizes_refreshed: usize,
     pub subtrees_walked: usize,
+    /// Folders listed again for hard-link names.
+    pub link_dirs: usize,
 }
 
 /// Applies journal reads until `source` returns `None` or `stop()` is true. `walk` services the
@@ -307,6 +310,22 @@ pub fn pump_journal(
                         stop,
                     )
                 })?;
+            }
+            if !out.link_dirs.is_empty() {
+                note("links", cursor);
+                report.link_dirs += retry_busy(stop, || {
+                    crate::links::sync_folders(
+                        conn,
+                        vol.volume_id,
+                        vol.mount,
+                        vol.root_frn,
+                        &out.link_dirs,
+                        lister,
+                        &options.excludes,
+                        stop,
+                    )
+                })?
+                .dirs;
             }
             if !out.subtree_walks.is_empty() {
                 note("walk", cursor);
@@ -773,6 +792,37 @@ pub fn run_usn_volume(
         } else {
             row.next_usn
         };
+
+        // Names of hard-linked files that the load could not see (see `links`). It runs before
+        // the catch-up, so `index --volume` returns with them, and a stopped pass runs again on
+        // the next start.
+        if get_meta(&conn, &crate::links::links_key(vol))?.as_deref() != Some("complete") {
+            stop.set_activity("links");
+            let rep = crate::links::link_pass(
+                &mut conn,
+                vol,
+                mount,
+                root,
+                &FindLister,
+                &excludes,
+                &halt,
+            )?;
+            if rep.cancelled {
+                return Ok(());
+            }
+            retry_busy(&halt, || {
+                record_event(
+                    &conn,
+                    now(),
+                    Some(vol),
+                    "links",
+                    &format!(
+                        "listed {} folders: {} names added, {} removed",
+                        rep.dirs, rep.added, rep.removed
+                    ),
+                )
+            })?;
+        }
 
         let sizes_done = get_meta(&conn, &sizes_key(vol))?.as_deref() == Some("complete");
         if resume == Resume::Fresh || !sizes_done {

@@ -55,8 +55,14 @@ jobs:
           & $t status --json
           $db = Join-Path $env:UIKA_HOME "sugu.sqlite"
           "db bytes=$((Get-Item $db).Length)"
+          python -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); [print('event',r) for r in c.execute('select at,kind,detail from tachyon_events order by id')]" $db
           $q = Measure-Command { & $t query notepad.exe --json | Out-Host }
           "query notepad.exe exit=$LASTEXITCODE ms=$([math]::Round($q.TotalMilliseconds))"
+          # System32 files are hard links into the excluded WinSxS; the link pass names them.
+          $hits = (& $t query notepad.exe --limit 20) -join "`n"
+          $sys32 = $hits -match 'System32\\notepad\.exe'
+          $calc = ((& $t query calc.exe --limit 20) -join "`n") -match 'System32\\calc\.exe'
+          "hard-link names: System32 notepad.exe=$sys32 calc.exe=$calc"
           foreach ($text in @("no", "exe", "sys32", "ext:dll kernel")) {
             $m = Measure-Command { & $t query $text --limit 20 | Out-Null }
             "query '$text' exit=$LASTEXITCODE ms=$([math]::Round($m.TotalMilliseconds))"
@@ -64,6 +70,7 @@ jobs:
           & $t query zzqqxxnomatch | Out-Null
           "no-match exit=$LASTEXITCODE (want 7)"
           if ($LASTEXITCODE -ne 7) { exit 1 }
+          if (-not ($sys32 -and $calc)) { exit 1 }
           exit 0
 
       - name: smoke - live journal (create, rename, delete)
@@ -87,10 +94,24 @@ jobs:
           $del = $false
           foreach ($i in 1..30) { & $t query renamed_marker_7731 | Out-Null; if ($LASTEXITCODE -eq 7) { $del = $true; break }; Start-Sleep 1 }
           "delete seen=$del"
+          # A second name for an existing file arrives as a hard-link change.
+          Set-Content C:\tachyon-smoke\link_source_7731.txt "x"
+          foreach ($i in 1..30) { & $t query link_source_7731 | Out-Null; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep 1 }
+          New-Item -ItemType Directory -Force C:\tachyon-smoke\other | Out-Null
+          New-Item -ItemType HardLink -Path C:\tachyon-smoke\other\link_alias_7731.txt -Target C:\tachyon-smoke\link_source_7731.txt | Out-Null
+          $alias = $false
+          foreach ($i in 1..30) { & $t query link_alias_7731 | Out-Null; if ($LASTEXITCODE -eq 0) { $alias = $true; break }; Start-Sleep 1 }
+          & $t query link_source_7731 | Out-Null; $srcKept = ($LASTEXITCODE -eq 0)
+          Remove-Item C:\tachyon-smoke\other\link_alias_7731.txt
+          $aliasGone = $false
+          foreach ($i in 1..30) { & $t query link_alias_7731 | Out-Null; if ($LASTEXITCODE -eq 7) { $aliasGone = $true; break }; Start-Sleep 1 }
+          & $t query link_source_7731 | Out-Null; $srcStill = ($LASTEXITCODE -eq 0)
+          "hard link seen=$alias source kept=$srcKept link removal seen=$aliasGone source still=$srcStill"
           "idx working set MB=$([math]::Round((Get-Process -Id $idx.Id).WorkingSet64/1MB,1))"
           Stop-Process -Id $idx.Id -Force
           Get-Content "$env:RUNNER_TEMP\idx-err.txt" -Tail 30
           if (-not ($found -and $ren -and $oldGone -and $del)) { exit 1 }
+          if (-not ($alias -and $srcKept -and $aliasGone -and $srcStill)) { exit 1 }
           # The last query's exit code (7, no match) would otherwise become the step's.
           exit 0
 

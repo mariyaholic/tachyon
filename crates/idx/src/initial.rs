@@ -159,6 +159,7 @@ fn load(
     // generation of the volume would hide it).
     retry_busy(stop, || {
         set_meta(conn, &crate::stat_pass::sizes_key(vol), "partial")?;
+        set_meta(conn, &crate::links::links_key(vol), "partial")?;
         conn.execute(
             "UPDATE tachyon_volumes SET state = 'indexing' WHERE id = ?1",
             [vol],
@@ -286,6 +287,8 @@ fn clear_leftovers(conn: &mut Connection, vol: i64) -> Result<()> {
     tx.commit().map_err(map_sqlite_err)
 }
 
+/// Writes one enumeration batch. A file with several hard links can come back once per name;
+/// the first name takes the file's row and each later one gets a link row (see `links`).
 fn insert_raw(conn: &mut Connection, vol: i64, recs: &[UsnRecord]) -> Result<()> {
     let tx = conn.transaction().map_err(map_sqlite_err)?;
     {
@@ -293,18 +296,42 @@ fn insert_raw(conn: &mut Connection, vol: i64, recs: &[UsnRecord]) -> Result<()>
             .prepare_cached(
                 "INSERT INTO tachyon_files (volume_id, frn, parent_frn, name, depth, kind, size, mtime, attrs)
                  VALUES (?1, ?2, ?3, ?4, 0, ?5, NULL, ?6, ?7)
-                 ON CONFLICT(volume_id, frn) DO UPDATE SET
-                   parent_frn = excluded.parent_frn, name = excluded.name, depth = 0,
-                   kind = excluded.kind, mtime = excluded.mtime, attrs = excluded.attrs",
+                 ON CONFLICT(volume_id, frn) DO NOTHING",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut place = tx
+            .prepare_cached(
+                "SELECT parent_frn, name FROM tachyon_files WHERE volume_id = ?1 AND frn = ?2",
             )
             .map_err(map_sqlite_err)?;
         for r in recs {
+            let kind = kind_of(r.attrs);
+            let added = stmt
+                .execute(params![
+                    vol,
+                    r.frn,
+                    r.parent_frn,
+                    r.name,
+                    kind,
+                    r.timestamp,
+                    i64::from(r.attrs)
+                ])
+                .map_err(map_sqlite_err)?;
+            if added > 0 || kind != "file" {
+                continue;
+            }
+            let (parent, name): (i64, String) = place
+                .query_row(params![vol, r.frn], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(map_sqlite_err)?;
+            if parent == r.parent_frn && fold::key(&name) == fold::key(&r.name) {
+                continue;
+            }
             stmt.execute(params![
                 vol,
-                r.frn,
+                crate::links::link_frn(r.parent_frn, &r.name),
                 r.parent_frn,
                 r.name,
-                kind_of(r.attrs),
+                kind,
                 r.timestamp,
                 i64::from(r.attrs)
             ])
@@ -527,6 +554,43 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tachyon_fts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fts, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_enumerated_under_two_names_keeps_both() {
+        let (dir, mut conn, vol) = setup("links");
+        let opts = Excludes::new(vec![], true);
+        // C:\Windows (30) > System32 (31), WinSxS (32); file 100 is listed under both
+        let recs = vec![
+            rec(30, 5, true, "Windows"),
+            rec(31, 30, true, "System32"),
+            rec(32, 30, true, "WinSxS"),
+            rec(100, 32, false, "notepad.exe"),
+            rec(100, 31, false, "notepad.exe"),
+            rec(100, 32, false, "notepad.exe"),
+        ];
+        let rep = initial_load(
+            &mut conn,
+            &target(vol),
+            &mut VecSource(vec![recs]),
+            &opts,
+            9,
+            1,
+        )
+        .unwrap();
+        assert_eq!(rep.indexed, 3);
+        let path: String = conn
+            .query_row(
+                "SELECT path FROM tachyon_fts WHERE rowid = ?1",
+                [usn_fts_rowid(
+                    vol,
+                    crate::links::link_frn(31, "notepad.exe"),
+                )],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(path, r"C:\Windows\System32\notepad.exe");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

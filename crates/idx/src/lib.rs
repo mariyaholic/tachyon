@@ -2,6 +2,7 @@
 
 pub mod busy;
 pub mod initial;
+pub mod links;
 pub mod migrate;
 pub mod service;
 pub mod stat_pass;

@@ -11,6 +11,8 @@ use tachyon_core::exit::{Error, Result};
 use tachyon_core::fold;
 use tachyon_core::paths::FrnCache;
 
+use crate::links;
+
 pub const USN_REASON_DATA_OVERWRITE: u32 = 0x0000_0001;
 pub const USN_REASON_DATA_EXTEND: u32 = 0x0000_0002;
 pub const USN_REASON_DATA_TRUNCATION: u32 = 0x0000_0004;
@@ -18,6 +20,7 @@ pub const USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
 pub const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
 pub const USN_REASON_RENAME_OLD_NAME: u32 = 0x0000_1000;
 pub const USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
+pub const USN_REASON_HARD_LINK_CHANGE: u32 = 0x0001_0000;
 pub const USN_REASON_JOURNAL_DELETE: u32 = 0x0004_0000;
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -192,6 +195,9 @@ pub struct BatchOutcome {
     /// Files whose size is unknown or changed (create, extend, truncate, overwrite).
     pub size_refresh: Vec<i64>,
     pub subtree_walks: Vec<SubtreeWalk>,
+    /// Folders whose file names the caller lists again: a hard link was added or removed there,
+    /// or a file changed through a name other than the one its row holds (see `links`).
+    pub link_dirs: Vec<i64>,
 }
 
 /// Applies a batch of USN records inside one transaction, only updating `next_usn`
@@ -257,6 +263,17 @@ fn delete_subtree(tx: &Transaction<'_>, volume_id: i64, frn: i64) -> Result<()> 
     Ok(())
 }
 
+/// `(parent_frn, name)` of a row.
+fn row_place(tx: &Transaction<'_>, volume_id: i64, frn: i64) -> Result<Option<(i64, String)>> {
+    tx.query_row(
+        "SELECT parent_frn, name FROM tachyon_files WHERE volume_id = ?1 AND frn = ?2",
+        params![volume_id, frn],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(map_sqlite_err)
+}
+
 fn row_depth(tx: &Transaction<'_>, volume_id: i64, frn: i64) -> Result<Option<i64>> {
     tx.query_row(
         "SELECT depth FROM tachyon_files WHERE volume_id = ?1 AND frn = ?2",
@@ -285,20 +302,16 @@ pub fn apply_usn_batch_with(
     let mut moved_dirs: BTreeSet<i64> = BTreeSet::new();
     let mut size_refresh: BTreeSet<i64> = BTreeSet::new();
     let mut subtree_walks: Vec<SubtreeWalk> = Vec::new();
+    let mut link_dirs: BTreeSet<i64> = BTreeSet::new();
+    let mut link_renames: BTreeSet<i64> = BTreeSet::new();
     let mount_len = mount.trim_end_matches(['\\', '/']).len();
 
     for rec in records {
         if (rec.reason & USN_REASON_FILE_DELETE) != 0 {
             delete_subtree(&tx, volume_id, rec.frn)?;
+            links::delete_link(&tx, volume_id, rec.parent_frn, &rec.name)?;
             cache.invalidate_volume(volume_id);
             size_refresh.remove(&rec.frn);
-            continue;
-        }
-
-        // Skip bare OLD_NAME when paired with NEW_NAME or when only old name arrives prior to new name.
-        if (rec.reason & USN_REASON_RENAME_OLD_NAME) != 0
-            && (rec.reason & USN_REASON_RENAME_NEW_NAME) == 0
-        {
             continue;
         }
         if root_frn == Some(rec.frn) {
@@ -310,6 +323,47 @@ pub fn apply_usn_batch_with(
         } else {
             row_depth(&tx, volume_id, rec.parent_frn)?
         };
+        // A file with several names gets records under each of them. The row holds one name;
+        // a record under another name must not move or delete it. `other_name` is true when the
+        // record names something other than the row's (parent, name).
+        let place = row_place(&tx, volume_id, rec.frn)?;
+        let other_name = place.as_ref().is_some_and(|(parent, name)| {
+            *parent != rec.parent_frn || fold::key(name) != fold::key(&rec.name)
+        });
+
+        if (rec.reason & USN_REASON_HARD_LINK_CHANGE) != 0 {
+            // A name was added or removed; the record does not say which. The folder listing
+            // settles it.
+            if parent_depth.is_some() {
+                link_dirs.insert(rec.parent_frn);
+            }
+            continue;
+        }
+        if (rec.reason & USN_REASON_RENAME_OLD_NAME) != 0
+            && (rec.reason & USN_REASON_RENAME_NEW_NAME) == 0
+        {
+            // The old half of a rename. When it names a link rather than the row, the new half
+            // renames that link, not the row.
+            if other_name {
+                links::delete_link(&tx, volume_id, rec.parent_frn, &rec.name)?;
+                link_renames.insert(rec.frn);
+            }
+            continue;
+        }
+        let renamed = (rec.reason & USN_REASON_RENAME_NEW_NAME) != 0;
+        let data_changed = rec.reason
+            & (USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION)
+            != 0;
+        if other_name && (!renamed || link_renames.contains(&rec.frn)) {
+            if parent_depth.is_some() {
+                link_dirs.insert(rec.parent_frn);
+            }
+            if data_changed {
+                size_refresh.insert(rec.frn);
+            }
+            continue;
+        }
+
         let Some(parent_depth) = parent_depth else {
             // Parent is excluded or was never indexed; whatever is below it stays out too.
             delete_subtree(&tx, volume_id, rec.frn)?;
@@ -347,6 +401,8 @@ pub fn apply_usn_batch_with(
             ],
         )
         .map_err(map_sqlite_err)?;
+        // The row now holds this name; a link row for it would list the file twice.
+        links::delete_link(&tx, volume_id, rec.parent_frn, &rec.name)?;
 
         if existing.is_some() && kind == "dir" {
             cache.invalidate_volume(volume_id);
@@ -367,7 +423,6 @@ pub fn apply_usn_batch_with(
             &full_path,
         )?;
 
-        let renamed = (rec.reason & USN_REASON_RENAME_NEW_NAME) != 0;
         if kind == "dir" && renamed {
             moved_dirs.insert(rec.frn);
             if existing.is_none() {
@@ -378,9 +433,6 @@ pub fn apply_usn_batch_with(
                 });
             }
         }
-        let data_changed = rec.reason
-            & (USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION)
-            != 0;
         if kind == "file" && (existing.is_none() || data_changed) {
             size_refresh.insert(rec.frn);
         }
@@ -456,6 +508,7 @@ pub fn apply_usn_batch_with(
     Ok(BatchOutcome {
         size_refresh: size_refresh.into_iter().collect(),
         subtree_walks,
+        link_dirs: link_dirs.into_iter().collect(),
     })
 }
 
@@ -616,6 +669,124 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tachyon_fts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fts, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_under_a_second_name_keeps_the_row_and_asks_for_a_listing() {
+        let (dir, mut conn, vol) = setup("links");
+        let opts = BatchOptions {
+            excludes: Excludes::new(vec![], true),
+        };
+        let (c, d) = (USN_REASON_FILE_CREATE, FILE_ATTRIBUTE_DIRECTORY);
+        // C:\Windows (10) > System32 (11) > notepad.exe (100); WinSxS (12) is excluded
+        let setup_batch = [
+            rec(10, 5, c, d, "Windows"),
+            rec(11, 10, c, d, "System32"),
+            rec(12, 10, c, d, "WinSxS"),
+            rec(100, 11, c, 0, "notepad.exe"),
+        ];
+        apply_usn_batch_with(&mut conn, vol, r"C:\", Some(5), &setup_batch, 1, 1, &opts).unwrap();
+        assert_eq!(
+            fts_path(&conn, vol, 100).as_deref(),
+            Some(r"C:\Windows\System32\notepad.exe")
+        );
+
+        // A servicing write through the WinSxS name, then a new link in System32 and one in an
+        // unindexed folder.
+        let batch = [
+            rec(100, 12, USN_REASON_DATA_OVERWRITE, 0, "notepad.exe"),
+            rec(100, 10, USN_REASON_HARD_LINK_CHANGE, 0, "notepad.exe"),
+            rec(100, 12, USN_REASON_HARD_LINK_CHANGE, 0, "n2.exe"),
+        ];
+        let out =
+            apply_usn_batch_with(&mut conn, vol, r"C:\", Some(5), &batch, 2, 2, &opts).unwrap();
+        assert_eq!(
+            fts_path(&conn, vol, 100).as_deref(),
+            Some(r"C:\Windows\System32\notepad.exe")
+        );
+        assert_eq!(out.link_dirs, vec![10]);
+        assert_eq!(out.size_refresh, vec![100]);
+
+        // Renaming the WinSxS name leaves the row alone; renaming the row's own name moves it.
+        let batch = [
+            rec(100, 12, USN_REASON_RENAME_OLD_NAME, 0, "notepad.exe"),
+            rec(100, 12, USN_REASON_RENAME_NEW_NAME, 0, "old.exe"),
+        ];
+        apply_usn_batch_with(&mut conn, vol, r"C:\", Some(5), &batch, 3, 3, &opts).unwrap();
+        assert_eq!(
+            fts_path(&conn, vol, 100).as_deref(),
+            Some(r"C:\Windows\System32\notepad.exe")
+        );
+        let batch = [
+            rec(100, 11, USN_REASON_RENAME_OLD_NAME, 0, "notepad.exe"),
+            rec(100, 11, USN_REASON_RENAME_NEW_NAME, 0, "notepad2.exe"),
+        ];
+        apply_usn_batch_with(&mut conn, vol, r"C:\", Some(5), &batch, 4, 4, &opts).unwrap();
+        assert_eq!(
+            fts_path(&conn, vol, 100).as_deref(),
+            Some(r"C:\Windows\System32\notepad2.exe")
+        );
+
+        // A row taking a name drops the link row of that name; the file's delete drops both.
+        let tx = conn.transaction().unwrap();
+        crate::links::put_link(
+            &tx,
+            vol,
+            10,
+            r"C:\Windows",
+            1,
+            "notepad.exe",
+            None,
+            &opts.excludes,
+            2,
+        )
+        .unwrap();
+        crate::links::put_link(
+            &tx,
+            vol,
+            11,
+            r"C:\Windows\System32",
+            2,
+            "calc.exe",
+            None,
+            &opts.excludes,
+            2,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        apply_usn_batch_with(
+            &mut conn,
+            vol,
+            r"C:\",
+            Some(5),
+            &[rec(200, 11, c, 0, "calc.exe")],
+            5,
+            5,
+            &opts,
+        )
+        .unwrap();
+        let link = crate::links::link_frn(11, "calc.exe");
+        assert_eq!(fts_path(&conn, vol, link), None);
+        apply_usn_batch_with(
+            &mut conn,
+            vol,
+            r"C:\",
+            Some(5),
+            &[rec(100, 10, USN_REASON_FILE_DELETE, 0, "notepad.exe")],
+            6,
+            6,
+            &opts,
+        )
+        .unwrap();
+        let left: Vec<String> = conn
+            .prepare("SELECT name FROM tachyon_files WHERE kind = 'file' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(left, ["calc.exe"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

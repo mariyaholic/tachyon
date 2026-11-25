@@ -450,3 +450,14 @@ silent, ambiguous or could not be followed as written.
   `parent_frn` now names `INDEXED BY tachyon_files_parent`. The phase B load also writes FTS rows
   in 8192-row batches sorted by rowid with no delete before each insert, so FTS5 keeps terms in
   memory instead of writing a segment per row.
+- **Hard-link names (2026-11-25, part of N03).** Most of `\Windows` outside WinSxS is hard links
+  into `\Windows\WinSxS`. A USN record names one link, and the row is keyed by FRN, so a file
+  whose recorded name sat in the excluded WinSxS was dropped and `System32\notepad.exe` could not
+  be found. `crates/idx/src/links.rs` adds link rows: a synthetic FRN (bit 47 set, an FNV-1a hash
+  of the parent FRN and folded name below it) in `tachyon_files` and a keyed FTS row, with no schema
+  change. They come from a second enumeration record for the same FRN, a listing pass over
+  `\Windows` after each load (`volume.<id>.links` in `tachyon_meta`), and a listing of each folder
+  where the journal reports `USN_REASON_HARD_LINK_CHANGE` (now in the read mask). A listing makes
+  the folder's file rows match the disk. A record under a name other than the row's no longer moves
+  or deletes the row. Hard links elsewhere on the volume are found only when the enumeration or
+  the journal reports them; full N03 stays M1.

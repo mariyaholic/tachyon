@@ -63,7 +63,7 @@ Run on 2026-11-18 with a lighter brief. The adviser judged the list saturated.
 |---|---|---|---|
 | N01 | Detect a journal wrap, deletion or id change and rescan | M0 | **code:** already done: `decide_resume` returns `IdChanged` or `Wrapped` and the volume is reloaded |
 | N02 | DB file readable only by the service account, with per-user filtering behind a broker | M1 | Ties to spec question 2: the owner kept the per-machine service with the DB ACL'd to the installing user |
-| N03 | Hard links: index every name and parent of one file reference | M1 | A USN record names one link only |
+| N03 | Hard links: index every name and parent of one file reference | M1 | A USN record names one link only. Partly done 2026-11-25: link rows for `\Windows` and for links the journal reports (`links.rs`) |
 | N04 | Accent-insensitive matching | M1 | **done 2026-11-18.** The earlier "covered" note was wrong: `cafe` did not find `Café`. Now `fold::search_key` drops accents for matching only, and FTS names hold that form (`fts_name_form = search2`) |
 | N05 | CLI exit code for "no matches" | M0 | **done:** exit 7 `NoMatch` (owner decision 2026-11-18). 1 is `Io`, so the next free code; marked "not an error" in `exit.rs` and spec §4 |
 | N06 | `tachyon check` / `reindex <volume>`: integrity check and a one-volume rebuild | M1 | Today recovery means `tachyon wipe` |
