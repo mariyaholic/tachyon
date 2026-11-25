@@ -6,6 +6,8 @@
 mod hotkey_thread;
 mod ui;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +58,65 @@ pub fn run(paths: Paths, config: ConfigCache, background: bool) -> Result<()> {
 
     let binding = crate::hotkey::parse(&config.config.hotkey).unwrap_or_default();
     let (tx, rx) = channel();
-    let rebind = Arc::new(Mutex::new(None));
+    let setup = Rc::new(RefCell::new(Some(Setup {
+        paths,
+        config,
+        binding,
+        tx,
+        rx,
+        rebind: Arc::new(Mutex::new(None)),
+    })));
+    // Direct3D 12 first: it needs no OpenGL driver, and on a machine without a GPU driver
+    // (a virtual machine, a remote session, the basic display adapter) Windows supplies a
+    // software device. OpenGL stays as the fallback when Direct3D 12 cannot start.
+    let first = launch(eframe::Renderer::Wgpu, &setup, background);
+    match first {
+        Err(e) if setup.borrow().is_some() => {
+            eprintln!("tachyon: Direct3D 12 renderer failed ({e}); trying OpenGL");
+            launch(eframe::Renderer::Glow, &setup, background)
+        }
+        other => other,
+    }
+    .map_err(|e| Error::Io {
+        context: "run palette window",
+        source: std::io::Error::other(e.to_string()),
+    })
+}
+
+/// What the palette app takes over once a renderer is up. It stays here until then, so a
+/// failed renderer leaves it for the next one.
+struct Setup {
+    paths: Paths,
+    config: ConfigCache,
+    binding: crate::hotkey::HotkeyBinding,
+    tx: std::sync::mpsc::Sender<UiMsg>,
+    rx: Receiver<UiMsg>,
+    rebind: Arc<Mutex<Option<crate::hotkey::HotkeyBinding>>>,
+}
+
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    use eframe::wgpu;
+    WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew {
+            instance_descriptor: wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::DX12,
+                ..Default::default()
+            },
+            // The palette draws a few hundred rectangles and glyphs: the integrated GPU is
+            // plenty and keeps the discrete one asleep.
+            power_preference: wgpu::PowerPreference::LowPower,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn launch(
+    renderer: eframe::Renderer,
+    setup: &Rc<RefCell<Option<Setup>>>,
+    background: bool,
+) -> std::result::Result<(), eframe::Error> {
     let viewport = egui::ViewportBuilder::default()
         .with_title(WINDOW_TITLE)
         .with_inner_size([
@@ -69,21 +129,34 @@ pub fn run(paths: Paths, config: ConfigCache, background: bool) -> Result<()> {
         .with_visible(!background);
     let options = eframe::NativeOptions {
         viewport,
+        renderer,
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
-    let label = binding.label.clone();
-    let rebind2 = Arc::clone(&rebind);
+    let setup = Rc::clone(setup);
     eframe::run_native(
         WINDOW_TITLE,
         options,
         Box::new(move |cc| {
+            let Some(Setup {
+                paths,
+                config,
+                binding,
+                tx,
+                rx,
+                rebind,
+            }) = setup.borrow_mut().take()
+            else {
+                return Err("palette state already taken".into());
+            };
             ui::install_style(
                 &cc.egui_ctx,
                 config.config.theme_family,
                 config.config.theme,
             );
+            let label = binding.label.clone();
             let hotkey_thread =
-                hotkey_thread::spawn(binding, tx, Arc::clone(&rebind2), cc.egui_ctx.clone());
+                hotkey_thread::spawn(binding, tx, Arc::clone(&rebind), cc.egui_ctx.clone());
             let mut ctl = PaletteController::new(paths, config, ProgramEnv::capture());
             ctl.service = tachyon_idx::service::query_service_state();
             if !background {
@@ -100,16 +173,12 @@ pub fn run(paths: Paths, config: ConfigCache, background: bool) -> Result<()> {
                 pending_place: !background,
                 requery: false,
                 hotkey_label: label,
-                rebind: rebind2,
+                rebind,
                 hotkey_thread,
                 hide_requested: false,
             }))
         }),
     )
-    .map_err(|e| Error::Io {
-        context: "run palette window",
-        source: std::io::Error::other(e.to_string()),
-    })
 }
 
 fn apply_autostart_setting(config: &ConfigCache) {

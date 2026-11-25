@@ -207,3 +207,7 @@ jobs:
             "exit code=$($p.ExitCode)"
           }
           Get-Content "$env:RUNNER_TEMP\pal-err.txt" -ErrorAction SilentlyContinue | Select-Object -Last 20
+          $err = Get-Content "$env:RUNNER_TEMP\pal-err.txt" -Raw -ErrorAction SilentlyContinue
+          "renderer fell back to OpenGL=$([bool]($err -match 'trying OpenGL'))"
+          if (-not $alive) { exit 1 }
+          exit 0

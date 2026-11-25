@@ -461,3 +461,8 @@ silent, ambiguous or could not be followed as written.
   the folder's file rows match the disk. A record under a name other than the row's no longer moves
   or deletes the row. Hard links elsewhere on the volume are found only when the enumeration or
   the journal reports them; full N03 stays M1.
+- **Palette renderer (2026-11-25).** The palette drew through OpenGL (`egui_glow`) and exited on
+  machines without an OpenGL 2.0 driver (the Windows runner, remote sessions, virtual machines).
+  It now draws through Direct3D 12 (`wgpu`, DX12 backend only, low-power adapter); without a GPU
+  driver Windows supplies a software adapter. When Direct3D 12 cannot start, the window falls back
+  to OpenGL and prints the reason on stderr.

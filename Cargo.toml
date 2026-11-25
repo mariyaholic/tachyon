@@ -29,7 +29,9 @@ windows = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_System_Registry",
 ] }
-eframe = { version = "0.31", default-features = false, features = ["glow", "accesskit", "default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "glow", "accesskit", "default_fonts"] }
+# eframe turns on no Windows backend of wgpu; the palette asks for Direct3D 12.
+wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
