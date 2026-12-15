@@ -93,10 +93,16 @@ pub fn apply_theme(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSetti
     v.window_fill = c(t.panel);
     v.window_stroke = Stroke::new(1.0_f32, c(t.line));
     v.popup_shadow = egui::epaint::Shadow::NONE;
+    // No other colour may reach the window: every field egui paints with is set from a token,
+    // including the ones `Visuals::dark`/`light` would otherwise fill with their own colours.
+    v.window_shadow = egui::epaint::Shadow::NONE;
     v.extreme_bg_color = c(t.input);
+    v.code_bg_color = c(t.panel_2);
     v.faint_bg_color = c(t.panel);
     v.override_text_color = Some(c(t.text));
     v.hyperlink_color = c(t.accent);
+    v.warn_fg_color = c(t.accent_bright);
+    v.text_cursor.stroke = Stroke::new(1.0_f32, c(t.accent));
     v.selection.bg_fill = c(t.accent).gamma_multiply(0.35);
     v.selection.stroke = Stroke::new(1.0_f32, c(t.accent));
     v.error_fg_color = c(t.lining);
