@@ -461,6 +461,8 @@ pub struct PaletteController {
     conn: Option<Connection>,
     access: AccessCache<PlatformProbe>,
     programs: Vec<QueryResultRow>,
+    program_job: Option<mpsc::Receiver<ProgramList>>,
+    program_generation: u64,
     roots: Vec<ProgramRoot>,
     page: usize,
     pub env: ProgramEnv,
@@ -468,6 +470,13 @@ pub struct PaletteController {
     watch: Option<RefreshWatch>,
     update_install_phase: Arc<Mutex<UpdateInstallPhase>>,
     manual_update: Option<mpsc::Receiver<Result<UpdateCheckOutcome>>>,
+}
+
+/// One finished background program walk. The generation drops a list that a later show made
+/// obsolete, so the palette never paints an older Start Menu over a newer one.
+struct ProgramList {
+    generation: u64,
+    programs: Vec<QueryResultRow>,
 }
 
 /// After a stale answer the palette asks the indexer to catch up and watches the index mark.
@@ -507,6 +516,8 @@ impl PaletteController {
             conn: None,
             access: platform_filter(),
             programs: Vec::new(),
+            program_job: None,
+            program_generation: 0,
             roots: Vec::new(),
             page: 0,
             env,
@@ -936,12 +947,58 @@ impl PaletteController {
 
     fn reopen_index(&mut self) {
         self.conn = open_readonly(&self.paths.db, self.config.config.busy_timeout_ms).ok();
-        self.programs = self
-            .conn
-            .as_ref()
-            .and_then(|c| load_programs(c, &self.roots).ok())
-            .unwrap_or_default();
+        self.reload_programs();
         self.refresh_index_status();
+    }
+
+    /// Walks the program roots on its own thread. `on_show` runs on the UI thread, and a walk
+    /// over the index is a lookup per folder, so it must not delay the first frame of a show.
+    /// The previous list stays in use until the new one arrives, and one load runs at a time.
+    fn reload_programs(&mut self) {
+        if self.program_job.is_some() || self.conn.is_none() {
+            return;
+        }
+        let db = self.paths.db.clone();
+        let roots = self.roots.clone();
+        let busy = self.config.config.busy_timeout_ms;
+        self.program_generation += 1;
+        let generation = self.program_generation;
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("tachyon-programs".to_string())
+            .spawn(move || {
+                let programs = open_readonly(&db, busy)
+                    .and_then(|conn| load_programs(&conn, &roots))
+                    .unwrap_or_default();
+                let _ = tx.send(ProgramList {
+                    generation,
+                    programs,
+                });
+            });
+        if spawned.is_ok() {
+            self.program_job = Some(rx);
+        }
+    }
+
+    /// True while a background program walk has not reported yet.
+    pub fn programs_pending(&self) -> bool {
+        self.program_job.is_some()
+    }
+
+    /// Takes a finished program list. True when the list arrived, so the open query runs again.
+    pub fn poll_programs(&mut self) -> bool {
+        let Some(rx) = &self.program_job else {
+            return false;
+        };
+        let Ok(list) = rx.try_recv() else {
+            return false;
+        };
+        self.program_job = None;
+        if list.generation != self.program_generation {
+            return false;
+        }
+        self.programs = list.programs;
+        true
     }
 
     fn refresh_index_status(&mut self) {
@@ -951,16 +1008,25 @@ impl PaletteController {
             })
             .unwrap_or(false)
         });
-        self.state.status = self
-            .conn
-            .as_ref()
-            .and_then(|conn| derive_status(conn, self.service).ok())
-            .unwrap_or_else(|| IndexerStatus {
+        // A database that opened but cannot be read is a different answer from no database at
+        // all: say which one it is, so a damaged index never reads as an empty one.
+        self.state.status = match &self.conn {
+            Some(conn) => match derive_status(conn, self.service) {
+                Ok(status) => status,
+                Err(error) => IndexerStatus {
+                    state: IndexerState::Stale {
+                        reason: format!("the index cannot be read. {error}"),
+                    },
+                    offline: 0,
+                },
+            },
+            None => IndexerStatus {
                 state: IndexerState::Stale {
                     reason: "nothing is indexed yet".into(),
                 },
                 offline: 0,
-            });
+            },
+        };
     }
 
     pub fn index_ready(&self) -> bool {
@@ -2041,6 +2107,29 @@ mod tests {
         assert!(c.state.available_update.is_none());
         c.on_show();
         assert!(c.state.available_update.is_none());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_index_says_so_instead_of_nothing_is_indexed() {
+        let dir = std::env::temp_dir().join(format!("tachyon-pal-damage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::from_home(dir.clone());
+        // A valid SQLite file with none of the ledger tables: it opens, then every read fails.
+        let scratch = Connection::open(&paths.db).unwrap();
+        scratch.execute_batch("PRAGMA user_version = 3;").unwrap();
+        drop(scratch);
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut c = PaletteController::new(paths, cfg, ProgramEnv::default());
+        c.on_show();
+        match &c.state.status.state {
+            IndexerState::Stale { reason } => {
+                assert!(reason.contains("cannot be read"), "reason was {reason:?}")
+            }
+            other => panic!("status was {other:?}"),
+        }
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }
