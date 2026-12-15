@@ -86,6 +86,15 @@ pub fn open_readonly(db_path: &Path, busy_timeout_ms: u64) -> Result<Connection>
             db_path.display()
         )));
     }
+    // A crash between creating the file and the first migration leaves a 0-byte file. SQLite
+    // accepts it as an empty database, so every later read would fail with "no such table" from
+    // deep inside a query. Say what it is; the indexer rebuilds on its next start.
+    if std::fs::metadata(db_path).is_ok_and(|m| m.len() == 0) {
+        return Err(Error::Refused(format!(
+            "index database at {} is empty (0 bytes); it is rebuilt at the next indexer start",
+            db_path.display()
+        )));
+    }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(db_path, flags).map_err(map_sqlite_err)?;
     conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
