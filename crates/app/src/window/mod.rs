@@ -234,8 +234,10 @@ impl eframe::App for PaletteApp {
         }
         let index_before = self.ctl.index_job_state();
         self.requery |= self.ctl.poll_indexer();
+        // The Start Menu walk runs off the UI thread; its list arrives here.
+        self.requery |= self.ctl.poll_programs();
         if !self.visible {
-            if self.ctl.index_poll_pending() {
+            if self.ctl.index_poll_pending() || self.ctl.programs_pending() {
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
             return;
@@ -328,8 +330,11 @@ impl eframe::App for PaletteApp {
         if index_now != index_before {
             ctx.request_repaint();
         }
-        if self.ctl.index_poll_pending() || self.ctl.manual_update_pending() {
-            ctx.request_repaint_after(Duration::from_millis(500));
+        if self.ctl.index_poll_pending()
+            || self.ctl.manual_update_pending()
+            || self.ctl.programs_pending()
+        {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
 
         let focused = ctx.input(|i| i.viewport().focused);
