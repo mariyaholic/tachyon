@@ -21,6 +21,12 @@ pub const FTS_FORM_NFC: &str = "nfc1";
 /// Current value of [`FTS_FORM_KEY`]: every FTS name is [`fts_name`] (the search key).
 pub const FTS_FORM_SEARCH: &str = "search2";
 
+/// Returns true when `c` is a Unicode combining mark.
+#[inline]
+pub fn is_combining_mark(c: char) -> bool {
+    unicode_normalization::char::is_combining_mark(c)
+}
+
 /// Returns `s` in Unicode normalization form C.
 pub fn nfc(s: &str) -> String {
     s.nfc().collect()
@@ -42,11 +48,17 @@ pub fn search_key(s: &str) -> String {
     if s.is_ascii() {
         return s.to_ascii_lowercase();
     }
-    let base: String = s
-        .nfd()
-        .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
-        .collect();
+    let base: String = s.nfd().filter(|c| !is_combining_mark(*c)).collect();
     key(&base)
+}
+
+/// Zero-copy when `s` is already lowercase ASCII, otherwise allocates the folded search key.
+pub fn search_key_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(search_key(s))
+    }
 }
 
 /// The text written to `tachyon_fts.name`: the [`search_key`] of the file name, so a trigram
@@ -67,18 +79,24 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
         "tachyon_fold",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
-            let text: Option<String> = ctx.get(0)?;
-            Ok(text.map(|t| key(&t)))
+        |ctx| match ctx.get_raw(0) {
+            rusqlite::types::ValueRef::Null => Ok(None),
+            raw => {
+                let s = raw.as_str()?;
+                Ok(Some(key(s)))
+            }
         },
     )?;
     conn.create_scalar_function(
         "tachyon_match",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
-            let text: Option<String> = ctx.get(0)?;
-            Ok(text.map(|t| search_key(&t)))
+        |ctx| match ctx.get_raw(0) {
+            rusqlite::types::ValueRef::Null => Ok(None),
+            raw => {
+                let s = raw.as_str()?;
+                Ok(Some(search_key(s)))
+            }
         },
     )
 }

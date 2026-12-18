@@ -141,6 +141,9 @@ pub struct StatReport {
     pub cancelled: bool,
 }
 
+/// Maximum pending size updates buffered before committing a short write transaction.
+const STAT_WRITE_BATCH: usize = 512;
+
 /// Fills sizes for every file of the volume. `stop` is polled between directories.
 pub fn fill_sizes(
     conn: &mut Connection,
@@ -153,21 +156,25 @@ pub fn fill_sizes(
     retry_busy(stop, || set_meta(conn, &sizes_key(volume_id), "partial"))?;
     let mut report = StatReport::default();
     let mut stack: Vec<(i64, String)> = vec![(root_frn, mount.to_string())];
+    let mut pending: Vec<(i64, i64)> = Vec::with_capacity(STAT_WRITE_BATCH);
     while let Some((dir_frn, dir_path)) = stack.pop() {
         if stop() {
+            // Leave unsaved buffered rows for the next pass (`sizes` remains `partial`), so
+            // cancellation returns promptly and never turns into Err(Busy) under lock contention.
+            pending.clear();
             report.cancelled = true;
             return Ok(report);
         }
-        let children: Vec<(i64, String, String)> = {
+        let children: Vec<(i64, String, String, Option<i64>)> = {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT frn, name, kind FROM tachyon_files INDEXED BY tachyon_files_parent
+                    "SELECT frn, name, kind, size FROM tachyon_files INDEXED BY tachyon_files_parent
                      WHERE volume_id = ?1 AND parent_frn = ?2",
                 )
                 .map_err(map_sqlite_err)?;
             let rows = stmt
                 .query_map(params![volume_id, dir_frn], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })
                 .map_err(map_sqlite_err)?;
             let mut v = Vec::new();
@@ -177,10 +184,10 @@ pub fn fill_sizes(
             v
         };
         let mut by_name: HashMap<String, i64> = HashMap::new();
-        for (frn, name, kind) in &children {
+        for (frn, name, kind, size) in &children {
             if kind == "dir" {
                 stack.push((*frn, join_child_path(&dir_path, name)));
-            } else {
+            } else if size.is_none() {
                 by_name.insert(fold::key(name), *frn);
             }
         }
@@ -191,21 +198,30 @@ pub fn fill_sizes(
         let Some(listed) = lister.list(&dir_path) else {
             continue;
         };
-        // One short transaction per directory. A busy writer is retried, not fatal, and the pass
-        // yields the lock to the journal pump between directories.
-        report.sized += retry_busy(stop, || write_dir_sizes(conn, volume_id, &by_name, &listed))?;
-        std::thread::yield_now();
+        for e in listed.iter().filter(|e| !e.is_dir) {
+            if let Some(&frn) = by_name.get(&fold::key(&e.name)) {
+                pending.push((frn, e.size));
+            }
+        }
+        if pending.len() >= STAT_WRITE_BATCH {
+            // Short batched transaction; busy writes are retried and yield to the journal pump.
+            report.sized += retry_busy(stop, || write_size_batch(conn, volume_id, &pending))?;
+            pending.clear();
+            std::thread::yield_now();
+        }
+    }
+    if !pending.is_empty() {
+        report.sized += retry_busy(stop, || write_size_batch(conn, volume_id, &pending))?;
     }
     retry_busy(stop, || set_meta(conn, &sizes_key(volume_id), "complete"))?;
     Ok(report)
 }
 
-/// Writes the sizes of one directory in one transaction. Returns the rows changed.
-fn write_dir_sizes(
+/// Writes a batch of `(frn, size)` updates in one short transaction. Returns the rows changed.
+fn write_size_batch(
     conn: &mut Connection,
     volume_id: i64,
-    by_name: &HashMap<String, i64>,
-    listed: &[ListedEntry],
+    updates: &[(i64, i64)],
 ) -> Result<usize> {
     let tx = conn.transaction().map_err(map_sqlite_err)?;
     let mut sized = 0;
@@ -216,12 +232,10 @@ fn write_dir_sizes(
                  WHERE volume_id = ?1 AND frn = ?2 AND (size IS NULL OR size <> ?3)",
             )
             .map_err(map_sqlite_err)?;
-        for e in listed.iter().filter(|e| !e.is_dir) {
-            if let Some(frn) = by_name.get(&fold::key(&e.name)) {
-                sized += upd
-                    .execute(params![volume_id, frn, e.size])
-                    .map_err(map_sqlite_err)?;
-            }
+        for &(frn, size) in updates {
+            sized += upd
+                .execute(params![volume_id, frn, size])
+                .map_err(map_sqlite_err)?;
         }
     }
     tx.commit().map_err(map_sqlite_err)?;
@@ -229,6 +243,7 @@ fn write_dir_sizes(
 }
 
 /// Re-reads the size of specific files (create, extend, truncate, overwrite records).
+/// Groups files by parent directory so each directory is listed once outside the write lock.
 pub fn refresh_sizes(
     conn: &mut Connection,
     volume_id: i64,
@@ -237,29 +252,57 @@ pub fn refresh_sizes(
     frns: &[i64],
     lister: &dyn DirLister,
 ) -> Result<usize> {
+    if frns.is_empty() {
+        return Ok(0);
+    }
     let mut cache = FrnCache::default();
-    let mut updated = 0;
-    let tx = conn.transaction().map_err(map_sqlite_err)?;
-    for frn in frns {
-        let path = resolve_frn_path(&tx, &mut cache, volume_id, *frn, mount, root_frn)?;
+    let mut by_dir: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    for &frn in frns {
+        let path = resolve_frn_path(conn, &mut cache, volume_id, frn, mount, root_frn)?;
         let dir = tachyon_core::access::parent_dir(&path);
         let name = path[dir.len()..].trim_start_matches(['\\', '/']);
         if dir.is_empty() || name.is_empty() {
             continue;
         }
-        let Some(listed) = lister.list(dir) else {
+        by_dir
+            .entry(dir.to_string())
+            .or_default()
+            .push((frn, fold::key(name)));
+    }
+    let mut updates: Vec<(i64, i64)> = Vec::with_capacity(frns.len());
+    for (dir, targets) in by_dir {
+        let Some(listed) = lister.list(&dir) else {
             continue;
         };
-        let want = fold::key(name);
-        if let Some(e) = listed
-            .iter()
-            .find(|e| !e.is_dir && fold::key(&e.name) == want)
-        {
-            updated += tx
-                .execute(
-                    "UPDATE tachyon_files SET size = ?3 WHERE volume_id = ?1 AND frn = ?2",
-                    params![volume_id, frn, e.size],
-                )
+        if targets.len() == 1 {
+            let (frn, ref want) = targets[0];
+            if let Some(e) = listed
+                .iter()
+                .find(|e| !e.is_dir && fold::key(&e.name) == *want)
+            {
+                updates.push((frn, e.size));
+            }
+        } else {
+            let want_map: HashMap<String, i64> = targets.into_iter().map(|(f, n)| (n, f)).collect();
+            for e in listed.iter().filter(|e| !e.is_dir) {
+                if let Some(&frn) = want_map.get(&fold::key(&e.name)) {
+                    updates.push((frn, e.size));
+                }
+            }
+        }
+    }
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction().map_err(map_sqlite_err)?;
+    let mut updated = 0;
+    {
+        let mut upd = tx
+            .prepare_cached("UPDATE tachyon_files SET size = ?3 WHERE volume_id = ?1 AND frn = ?2")
+            .map_err(map_sqlite_err)?;
+        for &(frn, size) in &updates {
+            updated += upd
+                .execute(params![volume_id, frn, size])
                 .map_err(map_sqlite_err)?;
         }
     }
@@ -401,6 +444,34 @@ mod tests {
         assert_eq!(got[0].size, 5);
         assert!(got[1].is_dir);
         assert!(FsLister.list("/no/such/dir/zz").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_under_write_contention_returns_cancelled_not_busy() {
+        let (dir, _setup_conn, vol) = setup("cancel-busy");
+        let db = dir.join("sugu.sqlite");
+        let mut conn = open_writer(&db, 20).unwrap();
+        let polls = Cell::new(0);
+        let holder = open_writer(&db, 2000).unwrap();
+        let stop = || {
+            let n = polls.get() + 1;
+            polls.set(n);
+            if n == 2 {
+                // Acquire the write lock right before cancellation triggers.
+                holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+                return true;
+            }
+            false
+        };
+        let rep = fill_sizes(&mut conn, vol, r"C:\", 5, &fake(), &stop)
+            .expect("cancel must return Ok(cancelled), not Busy");
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert!(rep.cancelled);
+        assert_eq!(
+            get_meta(&conn, &sizes_key(vol)).unwrap().as_deref(),
+            Some("partial")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

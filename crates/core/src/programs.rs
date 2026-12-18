@@ -91,24 +91,47 @@ fn norm(path_key: &str) -> String {
     path_key.replace('/', "\\")
 }
 
+/// True when `a` and `b` represent the same path treating `/` and `\` as equal.
+fn path_eq_slash_insensitive(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(x, y)| x == y || ((x == b'/' || x == b'\\') && (y == b'/' || y == b'\\')))
+}
+
+/// True when `dir` equals `root` or is inside `root` (treating `/` and `\` as equal).
+fn path_is_under(dir: &str, root: &str, recursive: bool) -> bool {
+    let root = root.trim_end_matches(['\\', '/']);
+    if dir.len() < root.len() {
+        return false;
+    }
+    if dir.len() == root.len() {
+        return path_eq_slash_insensitive(dir, root);
+    }
+    if !recursive {
+        return false;
+    }
+    let sep = dir.as_bytes()[root.len()];
+    (sep == b'\\' || sep == b'/') && path_eq_slash_insensitive(&dir[..root.len()], root)
+}
+
 /// True when `path_key` (folded) is a program: right extension and under a program root. PATH
 /// roots match direct children only.
 pub fn is_program(path_key: &str, roots: &[ProgramRoot]) -> bool {
-    let p = norm(path_key);
-    let Some((dir, name)) = p.rsplit_once('\\') else {
+    if roots.is_empty() {
+        return false;
+    }
+    let Some(sep_idx) = path_key.rfind(['\\', '/']) else {
         return false;
     };
+    let dir = &path_key[..sep_idx];
+    let name = &path_key[sep_idx + 1..];
     if !has_program_ext(name) {
         return false;
     }
-    roots.iter().any(|r| {
-        let root = norm(&r.key);
-        if r.recursive {
-            dir == root || dir.starts_with(&format!("{root}\\"))
-        } else {
-            dir == root
-        }
-    })
+    roots
+        .iter()
+        .any(|r| path_is_under(dir, &r.key, r.recursive))
 }
 
 /// Loads program rows from the index for `roots`.
@@ -158,10 +181,11 @@ fn locate<'a>(volumes: &'a [VolumeRow], root_key: &str) -> Option<(&'a VolumeRow
 }
 
 fn find_dir(conn: &Connection, vol: &VolumeRow, comps: &[String]) -> Result<Option<i64>> {
+    let mut stmt = conn.prepare_cached(FIND_DIR_SQL).map_err(map_sqlite_err)?;
     let mut cur = vol.root_frn.unwrap_or(0);
     for c in comps {
-        let next: Option<i64> = conn
-            .query_row(FIND_DIR_SQL, params![vol.id, cur, c], |r| r.get(0))
+        let next: Option<i64> = stmt
+            .query_row(params![vol.id, cur, c], |r| r.get(0))
             .optional()
             .map_err(map_sqlite_err)?;
         match next {

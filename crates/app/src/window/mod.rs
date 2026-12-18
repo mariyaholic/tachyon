@@ -330,11 +330,10 @@ impl eframe::App for PaletteApp {
         if index_now != index_before {
             ctx.request_repaint();
         }
-        if self.ctl.index_poll_pending()
-            || self.ctl.manual_update_pending()
-            || self.ctl.programs_pending()
-        {
+        if self.ctl.programs_pending() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.ctl.index_poll_pending() || self.ctl.manual_update_pending() {
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
 
         let focused = ctx.input(|i| i.viewport().focused);

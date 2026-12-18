@@ -38,33 +38,9 @@ const ARCHIVO: &[u8] = include_bytes!("../../assets/fonts/Archivo-Regular.ttf");
 /// Installs the embedded Archivo face and Windows text, symbol and Japanese fallbacks.
 pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSetting) {
     apply_theme(ctx, family, setting);
-    let mut fonts = FontDefinitions::default();
-    for (name, file) in [
-        ("segoe", r"C:\Windows\Fonts\segoeui.ttf"),
-        ("segoe-symbol", r"C:\Windows\Fonts\seguisym.ttf"),
-        ("meiryo", r"C:\Windows\Fonts\meiryo.ttc"),
-    ] {
-        if let Ok(bytes) = std::fs::read(file) {
-            fonts.font_data.insert(
-                name.to_string(),
-                std::sync::Arc::new(FontData::from_owned(bytes)),
-            );
-            for fam in [FontFamily::Proportional, FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(fam)
-                    .or_default()
-                    .push(name.to_string());
-            }
-        }
-    }
-    if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-        if let Some(pos) = list.iter().position(|n| n == "segoe") {
-            let f = list.remove(pos);
-            list.insert(0, f);
-        }
-    }
-    // Archivo (SIL OFL 1.1, `assets/fonts/OFL.txt`) leads the proportional family.
+    let mut fonts = FontDefinitions::empty();
+    // Archivo (SIL OFL 1.1, `assets/fonts/OFL.txt`) leads the proportional family and acts as
+    // a guaranteed fallback if system font files are unavailable.
     fonts.font_data.insert(
         "archivo".to_string(),
         std::sync::Arc::new(FontData::from_static(ARCHIVO)),
@@ -73,7 +49,33 @@ pub fn install_style(ctx: &egui::Context, family: ThemeFamily, setting: ThemeSet
         .families
         .entry(FontFamily::Proportional)
         .or_default()
-        .insert(0, "archivo".to_string());
+        .push("archivo".to_string());
+    let mut mono = Vec::new();
+    for (name, file, is_mono) in [
+        ("segoe", r"C:\Windows\Fonts\segoeui.ttf", false),
+        ("consola", r"C:\Windows\Fonts\consola.ttf", true),
+        ("segoe-symbol", r"C:\Windows\Fonts\seguisym.ttf", false),
+        ("meiryo", r"C:\Windows\Fonts\meiryo.ttc", false),
+    ] {
+        if let Ok(bytes) = std::fs::read(file) {
+            fonts.font_data.insert(
+                name.to_string(),
+                std::sync::Arc::new(FontData::from_owned(bytes)),
+            );
+            if is_mono {
+                mono.push(name.to_string());
+            } else {
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .push(name.to_string());
+                mono.push(name.to_string());
+            }
+        }
+    }
+    mono.push("archivo".to_string());
+    fonts.families.insert(FontFamily::Monospace, mono);
     ctx.set_fonts(fonts);
 }
 

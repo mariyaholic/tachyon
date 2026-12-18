@@ -164,20 +164,11 @@ pub fn query_with(
     filter: &QueryFilter,
     ctx: &mut QueryContext<'_>,
 ) -> Result<QueryResponse> {
-    let stale: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM tachyon_volumes v
-                 WHERE v.state IN ('stale', 'error')
-                   AND NOT EXISTS (
-                       SELECT 1 FROM tachyon_meta m
-                       WHERE m.key = 'volume.' || v.id || '.offline' AND m.value = '1'
-                   )
-             )",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(map_sqlite_err)?;
+    let volumes_list = list_volumes(conn)?;
+    let (offline_all, sizes_partial) = volume_meta(conn)?;
+    let stale = volumes_list
+        .iter()
+        .any(|v| matches!(v.state.as_str(), "stale" | "error") && !offline_all.contains(&v.id));
     let limit = if filter.limit == 0 {
         DEFAULT_LIMIT
     } else {
@@ -200,12 +191,11 @@ pub fn query_with(
         return Ok(resp);
     }
 
-    let (offline, sizes_partial) = volume_meta(conn)?;
     resp.sizes_partial = sizes_partial;
     let offline: Vec<i64> = if filter.include_offline {
         Vec::new()
     } else {
-        offline
+        offline_all
     };
     let show_hidden = filter.show_hidden || plan.hidden;
     let cap = want.saturating_mul(8).clamp(200, 4_000) as i64;
@@ -214,8 +204,7 @@ pub fn query_with(
         None => Budget::Until(Instant::now() + ctx.scan_budget.unwrap_or(DEFAULT_SCAN_BUDGET)),
     };
 
-    let volumes: HashMap<i64, VolumeRow> =
-        list_volumes(conn)?.into_iter().map(|v| (v.id, v)).collect();
+    let volumes: HashMap<i64, VolumeRow> = volumes_list.into_iter().map(|v| (v.id, v)).collect();
 
     let fetched = fetch_candidates(conn, &plan, show_hidden, &offline, cap, budget, &volumes)?;
     let capped = fetched.rows.len() as i64 >= cap;
@@ -561,9 +550,22 @@ fn outer_filters(
         }
     }
     if let Some(r) = root {
-        let norm = path_key.replace('/', "\\");
-        if norm != r && !norm.starts_with(&format!("{r}\\")) {
+        if path_key.len() < r.len() {
             return false;
+        }
+        let prefix_eq = path_key
+            .bytes()
+            .take(r.len())
+            .zip(r.bytes())
+            .all(|(a, b)| a == b || ((a == b'/' || a == b'\\') && (b == b'/' || b == b'\\')));
+        if !prefix_eq {
+            return false;
+        }
+        if path_key.len() > r.len() {
+            let next = path_key.as_bytes()[r.len()];
+            if next != b'\\' && next != b'/' {
+                return false;
+            }
         }
     }
     true
@@ -616,7 +618,7 @@ fn path_matches(plan: &QueryPlan, path_key: &str) -> bool {
 /// Offline volume ids and whether any volume has a partial size fill.
 fn volume_meta(conn: &Connection) -> Result<(Vec<i64>, bool)> {
     let mut stmt = conn
-        .prepare("SELECT key, value FROM tachyon_meta WHERE key LIKE 'volume.%'")
+        .prepare_cached("SELECT key, value FROM tachyon_meta WHERE key LIKE 'volume.%'")
         .map_err(map_sqlite_err)?;
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -750,11 +752,12 @@ fn fetch_candidates(
         let mut got = run_rows(conn, &sql, args, false, budget, volumes)?;
         if got.rows.len() as i64 >= cap && !got.stopped {
             // The cap cut the match list in storage order, so the exact or prefix match of a
-            // common word can lie beyond it. Fetch those first, shortest names first (an exact
-            // match is the shortest), and put them ahead of the rest.
+            // common word can lie beyond it. FTS5 `^"term"` restricts the scan to rows whose
+            // first trigram starts at offset 0 (prefix matches only), avoiding scanning mid-name
+            // matches before sorting shortest names first.
             let n = term.chars().count() as i64;
             let mut args = vec![
-                Value::Text(format!("\"{escaped}\"")),
+                Value::Text(format!("^\"{escaped}\"")),
                 Value::Integer(n),
                 Value::Text(term.to_string()),
             ];
@@ -875,12 +878,17 @@ fn visit_rows(
         }
     }
     let out = (|| {
-        let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
+        let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
         let mut rows = stmt
             .query(params_from_iter(args.iter()))
             .map_err(map_sqlite_err)?;
         let mut cache = FrnCache::default();
-        while !budget.expired() {
+        let mut step = 0u32;
+        loop {
+            if step & 63 == 0 && budget.expired() {
+                return Ok(true);
+            }
+            step = step.wrapping_add(1);
             let Some(row) = rows.next().map_err(map_sqlite_err)? else {
                 return Ok(false);
             };
@@ -920,7 +928,6 @@ fn visit_rows(
                 return Ok(true);
             }
         }
-        Ok(true)
     })();
     conn.progress_handler(0, None::<fn() -> bool>);
     match out {

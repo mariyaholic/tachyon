@@ -151,6 +151,8 @@ pub fn join_child_path(parent: &str, name: &str) -> String {
         format!("{trimmed}\\{name}")
     } else if parent == "\\" || parent == "/" {
         format!("{parent}{name}")
+    } else if parent.starts_with('/') && !parent.contains('\\') {
+        format!("{trimmed}/{name}")
     } else {
         format!("{trimmed}\\{name}")
     }

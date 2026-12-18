@@ -459,10 +459,12 @@ pub struct PaletteController {
     last_index_finished_at: Option<i64>,
     index_ready: bool,
     conn: Option<Connection>,
+    open_error: Option<String>,
     access: AccessCache<PlatformProbe>,
     programs: Vec<QueryResultRow>,
     program_job: Option<mpsc::Receiver<ProgramList>>,
     program_generation: u64,
+    program_reload_queued: bool,
     roots: Vec<ProgramRoot>,
     page: usize,
     pub env: ProgramEnv,
@@ -514,10 +516,12 @@ impl PaletteController {
             last_index_finished_at: None,
             index_ready: false,
             conn: None,
+            open_error: None,
             access: platform_filter(),
             programs: Vec::new(),
             program_job: None,
             program_generation: 0,
+            program_reload_queued: false,
             roots: Vec::new(),
             page: 0,
             env,
@@ -946,18 +950,42 @@ impl PaletteController {
     }
 
     fn reopen_index(&mut self) {
-        self.conn = open_readonly(&self.paths.db, self.config.config.busy_timeout_ms).ok();
+        match open_readonly(&self.paths.db, self.config.config.busy_timeout_ms) {
+            Ok(conn) => {
+                self.conn = Some(conn);
+                self.open_error = None;
+            }
+            Err(Error::NotFound(_)) => {
+                self.conn = None;
+                self.open_error = None;
+            }
+            Err(error) => {
+                self.conn = None;
+                self.open_error = Some(error.to_string());
+            }
+        }
         self.reload_programs();
         self.refresh_index_status();
     }
 
     /// Walks the program roots on its own thread. `on_show` runs on the UI thread, and a walk
     /// over the index is a lookup per folder, so it must not delay the first frame of a show.
-    /// The previous list stays in use until the new one arrives, and one load runs at a time.
+    /// The previous list stays in use until the new one arrives, one load runs at a time, and an
+    /// overlapping request queues a single follow-up load while advancing the generation so the
+    /// obsolete list is dropped when it finishes.
     fn reload_programs(&mut self) {
-        if self.program_job.is_some() || self.conn.is_none() {
+        if self.conn.is_none() {
+            self.program_generation += 1;
+            self.programs.clear();
+            self.program_reload_queued = false;
             return;
         }
+        if self.program_job.is_some() {
+            self.program_generation += 1;
+            self.program_reload_queued = true;
+            return;
+        }
+        self.program_reload_queued = false;
         let db = self.paths.db.clone();
         let roots = self.roots.clone();
         let busy = self.config.config.busy_timeout_ms;
@@ -985,20 +1013,36 @@ impl PaletteController {
         self.program_job.is_some()
     }
 
-    /// Takes a finished program list. True when the list arrived, so the open query runs again.
+    /// Takes a finished program list. True when a current list arrived, so the open query runs
+    /// again. Clears the slot on disconnect so a crashed worker never spins repaints or blocks
+    /// later reloads.
     pub fn poll_programs(&mut self) -> bool {
         let Some(rx) = &self.program_job else {
             return false;
         };
-        let Ok(list) = rx.try_recv() else {
-            return false;
-        };
-        self.program_job = None;
-        if list.generation != self.program_generation {
-            return false;
+        match rx.try_recv() {
+            Ok(list) => {
+                self.program_job = None;
+                let applied = list.generation == self.program_generation;
+                if applied {
+                    self.programs = list.programs;
+                }
+                if self.program_reload_queued {
+                    self.program_reload_queued = false;
+                    self.reload_programs();
+                }
+                applied
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.program_job = None;
+                if self.program_reload_queued {
+                    self.program_reload_queued = false;
+                    self.reload_programs();
+                }
+                false
+            }
         }
-        self.programs = list.programs;
-        true
     }
 
     fn refresh_index_status(&mut self) {
@@ -1008,8 +1052,8 @@ impl PaletteController {
             })
             .unwrap_or(false)
         });
-        // A database that opened but cannot be read is a different answer from no database at
-        // all: say which one it is, so a damaged index never reads as an empty one.
+        // A database that failed to open or cannot be read is distinct from a missing database,
+        // so a 0-byte or damaged index reports the error instead of "nothing is indexed yet".
         self.state.status = match &self.conn {
             Some(conn) => match derive_status(conn, self.service) {
                 Ok(status) => status,
@@ -1020,11 +1064,19 @@ impl PaletteController {
                     offline: 0,
                 },
             },
-            None => IndexerStatus {
-                state: IndexerState::Stale {
-                    reason: "nothing is indexed yet".into(),
+            None => match &self.open_error {
+                Some(error) => IndexerStatus {
+                    state: IndexerState::Stale {
+                        reason: format!("the index cannot be read. {error}"),
+                    },
+                    offline: 0,
                 },
-                offline: 0,
+                None => IndexerStatus {
+                    state: IndexerState::Stale {
+                        reason: "nothing is indexed yet".into(),
+                    },
+                    offline: 0,
+                },
             },
         };
     }
@@ -1157,27 +1209,38 @@ impl PaletteController {
         };
         let cfg = &self.config.config;
         let limit = cfg.max_results;
-        let now = Self::now();
-        let mut extras = self.programs.clone();
-        let (frecency, pins) = match &self.ledger {
-            Some(l) => {
-                for p in l.recent_launch_paths(LAUNCH_CANDIDATES).unwrap_or_default() {
-                    extras.push(ledger_row(&p));
+        let (extras, program_roots, frecency, pins) = if self.state.input.trim().is_empty() {
+            self.state.pinned.clear();
+            (
+                Vec::new(),
+                Vec::new(),
+                Default::default(),
+                Default::default(),
+            )
+        } else {
+            let now = Self::now();
+            let mut extras = self.programs.clone();
+            let (frecency, pins) = match &self.ledger {
+                Some(l) => {
+                    for p in l.recent_launch_paths(LAUNCH_CANDIDATES).unwrap_or_default() {
+                        extras.push(ledger_row(&p));
+                    }
+                    for p in l.pinned_paths(&self.state.input).unwrap_or_default() {
+                        extras.push(ledger_row(&p));
+                    }
+                    (
+                        l.frecency_map(now).unwrap_or_default(),
+                        l.pin_keys(&self.state.input).unwrap_or_default(),
+                    )
                 }
-                for p in l.pinned_paths(&self.state.input).unwrap_or_default() {
-                    extras.push(ledger_row(&p));
-                }
-                (
-                    l.frecency_map(now).unwrap_or_default(),
-                    l.pin_keys(&self.state.input).unwrap_or_default(),
-                )
-            }
-            None => Default::default(),
+                None => Default::default(),
+            };
+            self.state.pinned = pins.clone();
+            (extras, self.roots.clone(), frecency, pins)
         };
-        self.state.pinned = pins.clone();
         let mut ctx = QueryContext {
             extras,
-            program_roots: self.roots.clone(),
+            program_roots,
             frecency,
             pins,
             access: Some(&mut self.access),
@@ -2145,6 +2208,98 @@ mod tests {
         assert!(!c.start_one_click_update());
         assert_eq!(c.update_install_phase(), UpdateInstallPhase::Idle);
 
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_byte_and_foreign_index_report_open_error_not_nothing_indexed() {
+        for (label, bytes) in [
+            ("zero", &b""[..]),
+            ("foreign", &b"not a sqlite database file\n"[..]),
+        ] {
+            let dir = std::env::temp_dir()
+                .join(format!("tachyon-pal-open-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let paths = Paths::from_home(dir.clone());
+            std::fs::write(&paths.db, bytes).unwrap();
+            let cfg = ConfigCache::load(&paths.config).unwrap();
+            let mut c = PaletteController::new(paths, cfg, ProgramEnv::default());
+            c.reopen_index();
+            match &c.state.status.state {
+                IndexerState::Stale { reason } => {
+                    assert!(
+                        reason.contains("cannot be read"),
+                        "{label}: reason was {reason:?}"
+                    );
+                }
+                other => panic!("{label}: status was {other:?}"),
+            }
+            drop(c);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn program_job_disconnect_clears_pending_and_queues_overlapping_reload() {
+        let (dir, conn) = db("prog-sm");
+        drop(conn);
+        let paths = Paths::from_home(dir.clone());
+        let cfg = ConfigCache::load(&paths.config).unwrap();
+        let mut c = PaletteController::new(paths, cfg, ProgramEnv::default());
+        c.conn = Some(open_readonly(&c.paths.db, 2000).unwrap());
+
+        // A worker thread that drops its sender without sending must clear programs_pending.
+        let (tx, rx) = mpsc::channel::<ProgramList>();
+        c.program_generation = 1;
+        c.program_job = Some(rx);
+        drop(tx);
+        assert!(c.programs_pending());
+        assert!(!c.poll_programs());
+        assert!(!c.programs_pending());
+
+        // An overlapping reload bumps generation, drops the obsolete list, and launches a fresh load.
+        let (tx1, rx1) = mpsc::channel::<ProgramList>();
+        c.program_generation = 10;
+        c.program_job = Some(rx1);
+        c.reload_programs();
+        assert_eq!(c.program_generation, 11);
+        assert!(c.program_reload_queued);
+        tx1.send(ProgramList {
+            generation: 10,
+            programs: vec![row("stale.lnk")],
+        })
+        .unwrap();
+        assert!(!c.poll_programs(), "stale generation is discarded");
+        assert!(c.programs.is_empty());
+        assert!(!c.program_reload_queued);
+        assert!(c.programs_pending(), "queued follow-up reload started");
+        // Wait briefly for the follow-up job to finish cleanly before deleting temp dir.
+        for _ in 0..100 {
+            if !c.programs_pending() {
+                break;
+            }
+            c.poll_programs();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Losing the database clears cached programs and invalidates any in-flight job.
+        c.programs = vec![row("old.lnk")];
+        let (tx2, rx2) = mpsc::channel::<ProgramList>();
+        c.program_job = Some(rx2);
+        let gen_before = c.program_generation;
+        c.conn = None;
+        c.reload_programs();
+        assert!(c.programs.is_empty());
+        assert!(c.program_generation > gen_before);
+        tx2.send(ProgramList {
+            generation: gen_before,
+            programs: vec![row("zombie.lnk")],
+        })
+        .unwrap();
+        assert!(!c.poll_programs());
+        assert!(c.programs.is_empty());
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }
