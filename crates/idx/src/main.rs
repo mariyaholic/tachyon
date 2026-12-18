@@ -1,4 +1,3 @@
-use chrono::Utc;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -103,7 +102,7 @@ fn run(cli: IdxCli) -> tachyon_core::exit::Result<()> {
                         limit,
                         rebuild,
                     },
-                    Utc::now().timestamp(),
+                    tachyon_idx::unix_now(),
                 )?;
                 println!(
                     "walk indexed {} entries on volume #{} (skipped reparse={}, excluded={}, cycle={})",

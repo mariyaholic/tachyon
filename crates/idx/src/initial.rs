@@ -19,7 +19,7 @@ use tachyon_core::paths::join_child_path;
 
 use crate::usn::{UsnRecord, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 
-pub const LOAD_BATCH: usize = 512;
+pub const LOAD_BATCH: usize = 4_096;
 /// Low 48 bits of an FRN are the MFT record number; record numbers below 24 are NTFS metafiles.
 const MFT_RECORD_MASK: i64 = 0x0000_FFFF_FFFF_FFFF;
 const FIRST_USER_RECORD: i64 = 24;
@@ -88,7 +88,7 @@ pub fn initial_load(
     let mut report = InitialReport::default();
 
     // Phase A
-    let mut pending: Vec<UsnRecord> = Vec::new();
+    let mut pending: Vec<UsnRecord> = Vec::with_capacity(LOAD_BATCH);
     while let Some(batch) = source.next_batch()? {
         for rec in batch {
             report.enumerated += 1;
@@ -109,7 +109,7 @@ pub fn initial_load(
     // Phase B
     let mount_len = target.mount.trim_end_matches(['\\', '/']).len();
     let mut stack: Vec<(i64, String, i64)> = vec![(target.root_frn, target.mount.to_string(), 0)];
-    let mut fts_rows: Vec<(i64, String, String, i64)> = Vec::new(); // frn, name, path, depth
+    let mut fts_rows: Vec<(i64, String, String, i64)> = Vec::with_capacity(LOAD_BATCH);
     while let Some((dir_frn, dir_path, dir_depth)) = stack.pop() {
         let children: Vec<(i64, String, String)> = {
             let mut stmt = conn
@@ -140,8 +140,8 @@ pub fn initial_load(
             }
             fts_rows.push((frn, name, path, dir_depth + 1));
             if fts_rows.len() >= LOAD_BATCH {
+                report.indexed += fts_rows.len();
                 flush_fts(conn, vol, &mut fts_rows)?;
-                report.indexed += LOAD_BATCH;
             }
         }
     }
@@ -237,9 +237,8 @@ fn flush_fts(
         let mut depth = tx
             .prepare_cached("UPDATE tachyon_files SET depth = ?3 WHERE volume_id = ?1 AND frn = ?2")
             .map_err(map_sqlite_err)?;
-        let mut del = tx
-            .prepare_cached("DELETE FROM tachyon_fts WHERE rowid = ?1")
-            .map_err(map_sqlite_err)?;
+        // `clear_leftovers` emptied this volume before Phase A, and Phase B visits every reachable
+        // FRN once, so keyed FTS inserts need no per-row DELETE lookup.
         let mut ins = tx
             .prepare_cached(
                 "INSERT INTO tachyon_fts (rowid, name, path, volume_id, frn)
@@ -251,8 +250,8 @@ fn flush_fts(
                 .execute(params![vol, frn, d])
                 .map_err(map_sqlite_err)?;
             let rowid = usn_fts_rowid(vol, *frn);
-            del.execute([rowid]).map_err(map_sqlite_err)?;
-            ins.execute(params![rowid, fold::fts_name(name), path, vol, frn])
+            let fts = fold::search_key_cow(name);
+            ins.execute(params![rowid, fts.as_ref(), path, vol, frn])
                 .map_err(map_sqlite_err)?;
         }
     }

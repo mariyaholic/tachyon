@@ -250,7 +250,6 @@ pub fn pump_journal(
             break;
         };
         report.reads += 1;
-        report.records += records.len();
         if records.is_empty() {
             cursor = next;
             if !live {
@@ -262,6 +261,9 @@ pub fn pump_journal(
         let chunks: Vec<&[UsnRecord]> = records.chunks(LIVE_BATCH).collect();
         let last = chunks.len() - 1;
         for (i, chunk) in chunks.into_iter().enumerate() {
+            if stop() {
+                break;
+            }
             let chunk_next = if i == last {
                 next
             } else {
@@ -280,6 +282,8 @@ pub fn pump_journal(
                     options,
                 )
             })?;
+            report.records += chunk.len();
+            cursor = chunk_next;
             if !out.size_refresh.is_empty() {
                 report.sizes_refreshed += retry_busy(stop, || {
                     refresh_sizes(
@@ -296,7 +300,6 @@ pub fn pump_journal(
                 report.subtrees_walked += retry_busy(stop, || walk(conn, w))?;
             }
         }
-        cursor = next;
     }
     Ok(report)
 }
@@ -589,7 +592,7 @@ pub fn run_usn_volume(
     use crate::walk::{walk_subtree, WalkOptions};
     use tachyon_core::db::{get_meta, get_volume, open_writer, upsert_volume};
 
-    let now = || chrono::Utc::now().timestamp();
+    let now = crate::unix_now;
     let mut conn = open_writer(db, cfg.busy_timeout_ms)?;
     let handle = match win::open_volume(&entry.mount) {
         Ok(h) => h,
@@ -1223,6 +1226,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rep.reads, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pump_stops_between_chunks_of_a_large_read() {
+        let dir = std::env::temp_dir().join(format!("tachyon-pump-chunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut conn = open_writer(&dir.join("sugu.sqlite"), 2000).unwrap();
+        let vol = upsert_volume(&conn, r"C:\", Some(1), "usn", Some(1), Some(5), "idle").unwrap();
+        let records: Vec<UsnRecord> = (0..(LIVE_BATCH + 10))
+            .map(|i| UsnRecord {
+                frn: 100 + i as i64,
+                parent_frn: 5,
+                usn: 1000 + i as i64,
+                reason: USN_REASON_FILE_CREATE,
+                attrs: 0,
+                name: format!("f{i}.txt"),
+                timestamp: Some(1),
+            })
+            .collect();
+        let mut src = Script(vec![(5000, records)]);
+        let target = LiveVolume {
+            volume_id: vol,
+            mount: r"C:\",
+            root_frn: 5,
+        };
+        let stop_flag = std::cell::Cell::new(false);
+        let applied_chunks = std::cell::Cell::new(0usize);
+        let rep = pump_journal(
+            &mut conn,
+            &target,
+            0,
+            &mut src,
+            &BatchOptions::default(),
+            &SizeFake,
+            &mut |_, _| Ok(0),
+            0,
+            &mut |_| Ok(()),
+            &|| stop_flag.get(),
+            &|| {
+                let c = applied_chunks.get() + 1;
+                applied_chunks.set(c);
+                // Signal stop during the first chunk so the second chunk must not run.
+                stop_flag.set(true);
+                1
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.reads, 1);
+        assert_eq!(rep.records, LIVE_BATCH);
+        assert_eq!(applied_chunks.get(), 1);
+        assert_eq!(
+            get_volume(&conn, vol).unwrap().unwrap().next_usn,
+            1000 + (LIVE_BATCH as i64) - 1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

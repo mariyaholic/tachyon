@@ -121,7 +121,14 @@ impl<'a> FuzzyTerm<'a> {
         if self.chars.len() < 2 {
             return None;
         }
-        if is_subsequence_of(word_initials(name).into_iter(), &self.chars) {
+        if name.is_ascii() {
+            if is_subsequence_of(
+                word_starts(name).map(|(_, c)| c.to_ascii_lowercase()),
+                &self.chars,
+            ) {
+                return Some(MatchTier::Acronym);
+            }
+        } else if is_subsequence_of(word_initials(name).into_iter(), &self.chars) {
             return Some(MatchTier::Acronym);
         }
         let stem = folded_name
@@ -209,7 +216,7 @@ pub fn word_initials(name: &str) -> Vec<char> {
 fn word_starts(name: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     let mut prev = ' ';
     name.char_indices().filter(move |&(idx, c)| {
-        if unicode_normalization::char::is_combining_mark(c) {
+        if fold::is_combining_mark(c) {
             return false;
         }
         let p = std::mem::replace(&mut prev, c);
@@ -231,15 +238,30 @@ fn is_subsequence_of(mut hay: impl Iterator<Item = char>, q: &[char]) -> bool {
 
 fn matches_typo(name: &str, stem: &str, q: &[char], edits: usize) -> bool {
     let close = |s: &str| {
-        let len = s.chars().count();
+        if s.len() + edits < q.len() {
+            return false;
+        }
+        let mut stack = ['\0'; 64];
+        let heap: Vec<char>;
+        let chars: &[char] = if s.len() <= stack.len() {
+            let mut len = 0;
+            for c in s.chars() {
+                stack[len] = c;
+                len += 1;
+            }
+            &stack[..len]
+        } else {
+            heap = s.chars().collect();
+            &heap
+        };
+        let len = chars.len();
         if len.abs_diff(q.len()) > edits {
             return false;
         }
-        let chars: Vec<_> = s.chars().collect();
         if chars[0] != q[0] && (chars[0] != q[1] || chars[1] != q[0]) {
             return false;
         }
-        let distance = edit_distance(&chars, q, edits);
+        let distance = edit_distance(chars, q, edits);
         let max_len = len.max(q.len());
         distance <= edits && (max_len - distance) * 100 >= max_len * 72
     };
@@ -249,10 +271,9 @@ fn matches_typo(name: &str, stem: &str, q: &[char], edits: usize) -> bool {
     let mut starts = word_starts(name).map(|(idx, _)| idx).peekable();
     while let Some(start) = starts.next() {
         let end = starts.peek().copied().unwrap_or(name.len());
-        let token = name[start..end].trim_end_matches(|c: char| {
-            !c.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(c)
-        });
-        if close(&fold::search_key(token)) {
+        let token = name[start..end]
+            .trim_end_matches(|c: char| !c.is_alphanumeric() && !fold::is_combining_mark(c));
+        if close(&fold::search_key_cow(token)) {
             return true;
         }
     }

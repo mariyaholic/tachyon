@@ -48,7 +48,8 @@ pub fn validate_usn_filesystem(filesystem_name: &str) -> Result<()> {
 /// Parses raw `USN_RECORD_V2` structs from a Win32 `FSCTL_ENUM_USN_DATA` /
 /// `FSCTL_READ_USN_JOURNAL` buffer (excluding the leading 8-byte next-USN header).
 pub fn parse_usn_records(buf: &[u8]) -> Result<Vec<UsnRecord>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(buf.len() / 96);
+    let mut utf16_scratch: Vec<u16> = Vec::new();
     let mut offset = 0usize;
 
     while offset + 60 <= buf.len() {
@@ -94,13 +95,18 @@ pub fn parse_usn_records(buf: &[u8]) -> Result<Vec<UsnRecord>> {
         }
 
         let name_bytes = &buf[offset + name_off..offset + name_off + name_len];
-        let utf16: Vec<u16> = name_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        let name = String::from_utf16_lossy(&utf16);
+        let pairs = name_bytes.as_chunks::<2>().0;
+        let name = if pairs.iter().all(|&[lo, hi]| hi == 0 && lo < 0x80) {
+            let mut s = String::with_capacity(pairs.len());
+            for &[lo, _] in pairs {
+                s.push(lo as char);
+            }
+            s
+        } else {
+            utf16_scratch.clear();
+            utf16_scratch.extend(pairs.iter().map(|c| u16::from_le_bytes(*c)));
+            String::from_utf16_lossy(&utf16_scratch)
+        };
 
         out.push(UsnRecord {
             usn,
@@ -223,11 +229,11 @@ pub fn apply_usn_batch(
     )
 }
 
-/// Removes `frn` and every descendant from both tables.
-fn delete_subtree(tx: &Transaction<'_>, volume_id: i64, frn: i64) -> Result<()> {
+/// Removes `frn` and every descendant from both tables. Returns how many rows were removed.
+fn delete_subtree(tx: &Transaction<'_>, volume_id: i64, frn: i64) -> Result<usize> {
     let descendants: Vec<i64> = {
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 "WITH RECURSIVE sub(frn) AS (
                    SELECT ?2
                    UNION ALL
@@ -247,25 +253,26 @@ fn delete_subtree(tx: &Transaction<'_>, volume_id: i64, frn: i64) -> Result<()> 
         }
         list
     };
+    let mut del_file = tx
+        .prepare_cached("DELETE FROM tachyon_files WHERE volume_id = ?1 AND frn = ?2")
+        .map_err(map_sqlite_err)?;
+    let mut removed = 0;
     for victim in descendants {
         delete_usn_fts(tx, volume_id, victim)?;
-        tx.execute(
-            "DELETE FROM tachyon_files WHERE volume_id = ?1 AND frn = ?2",
-            params![volume_id, victim],
-        )
-        .map_err(map_sqlite_err)?;
+        removed += del_file
+            .execute(params![volume_id, victim])
+            .map_err(map_sqlite_err)?;
     }
-    Ok(())
+    Ok(removed)
 }
 
 fn row_depth(tx: &Transaction<'_>, volume_id: i64, frn: i64) -> Result<Option<i64>> {
-    tx.query_row(
-        "SELECT depth FROM tachyon_files WHERE volume_id = ?1 AND frn = ?2",
-        params![volume_id, frn],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(map_sqlite_err)
+    tx.prepare_cached("SELECT depth FROM tachyon_files WHERE volume_id = ?1 AND frn = ?2")
+        .and_then(|mut s| {
+            s.query_row(params![volume_id, frn], |r| r.get(0))
+                .optional()
+        })
+        .map_err(map_sqlite_err)
 }
 
 /// Like [`apply_usn_batch`] with exclusion rules. `depth` is the parent's depth plus one.
@@ -290,8 +297,10 @@ pub fn apply_usn_batch_with(
 
     for rec in records {
         if (rec.reason & USN_REASON_FILE_DELETE) != 0 {
-            delete_subtree(&tx, volume_id, rec.frn)?;
-            cache.invalidate_volume(volume_id);
+            let removed = delete_subtree(&tx, volume_id, rec.frn)?;
+            if removed > 1 || (rec.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                cache.invalidate_volume(volume_id);
+            }
             size_refresh.remove(&rec.frn);
             continue;
         }
@@ -313,7 +322,10 @@ pub fn apply_usn_batch_with(
         };
         let Some(parent_depth) = parent_depth else {
             // Parent is excluded or was never indexed; whatever is below it stays out too.
-            delete_subtree(&tx, volume_id, rec.frn)?;
+            let removed = delete_subtree(&tx, volume_id, rec.frn)?;
+            if removed > 1 || (rec.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                cache.invalidate_volume(volume_id);
+            }
             continue;
         };
 
@@ -326,7 +338,7 @@ pub fn apply_usn_batch_with(
         };
         let existing = row_depth(&tx, volume_id, rec.frn)?;
 
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO tachyon_files (volume_id, frn, parent_frn, name, depth, kind, size, mtime, attrs)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)
              ON CONFLICT(volume_id, frn) DO UPDATE SET
@@ -336,7 +348,9 @@ pub fn apply_usn_batch_with(
                kind = excluded.kind,
                mtime = COALESCE(excluded.mtime, tachyon_files.mtime),
                attrs = excluded.attrs",
-            params![
+        )
+        .and_then(|mut s| {
+            s.execute(params![
                 volume_id,
                 rec.frn,
                 rec.parent_frn,
@@ -345,8 +359,8 @@ pub fn apply_usn_batch_with(
                 kind,
                 rec.timestamp,
                 rec.attrs as i64
-            ],
-        )
+            ])
+        })
         .map_err(map_sqlite_err)?;
 
         if existing.is_some() && kind == "dir" {
@@ -360,13 +374,8 @@ pub fn apply_usn_batch_with(
             continue;
         }
 
-        put_usn_fts(
-            &tx,
-            volume_id,
-            rec.frn,
-            &fold::fts_name(&rec.name),
-            &full_path,
-        )?;
+        let fts_name = fold::search_key_cow(&rec.name);
+        put_usn_fts(&tx, volume_id, rec.frn, fts_name.as_ref(), &full_path)?;
 
         let renamed = (rec.reason & USN_REASON_RENAME_NEW_NAME) != 0;
         if kind == "dir" && renamed {
@@ -395,7 +404,7 @@ pub fn apply_usn_batch_with(
         };
         let descendants: Vec<(i64, String, i64)> = {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "WITH RECURSIVE sub(frn, lvl) AS (
                        SELECT frn, 1 FROM tachyon_files INDEXED BY tachyon_files_parent
                        WHERE volume_id = ?1 AND parent_frn = ?2
@@ -429,28 +438,23 @@ pub fn apply_usn_batch_with(
         for (child_frn, child_name, lvl) in descendants {
             let new_path =
                 resolve_frn_path(&tx, &mut cache, volume_id, child_frn, mount, root_frn)?;
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE tachyon_files SET depth = ?3 WHERE volume_id = ?1 AND frn = ?2",
-                params![volume_id, child_frn, dir_depth + lvl],
             )
+            .and_then(|mut s| s.execute(params![volume_id, child_frn, dir_depth + lvl]))
             .map_err(map_sqlite_err)?;
-            put_usn_fts(
-                &tx,
-                volume_id,
-                child_frn,
-                &fold::fts_name(&child_name),
-                &new_path,
-            )?;
+            let fts_name = fold::search_key_cow(&child_name);
+            put_usn_fts(&tx, volume_id, child_frn, fts_name.as_ref(), &new_path)?;
         }
     }
 
     // Advance next_usn only as the final statement before commit.
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE tachyon_volumes
          SET next_usn = ?1, indexed_at = ?2, state = 'idle'
          WHERE id = ?3",
-        params![next_usn, now, volume_id],
     )
+    .and_then(|mut s| s.execute(params![next_usn, now, volume_id]))
     .map_err(map_sqlite_err)?;
 
     tx.commit().map_err(map_sqlite_err)?;

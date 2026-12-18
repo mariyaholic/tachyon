@@ -11,8 +11,8 @@ keywords = ["windows", "ntfs", "search", "launcher", "sqlite"]
 categories = ["command-line-utilities", "filesystem"]
 
 [workspace.dependencies]
-rusqlite = { version = "0.37", features = ["bundled", "backup", "functions", "hooks"] }
-clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.37", features = ["bundled", "functions", "hooks"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,27 +26,20 @@ windows = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
-    "Win32_Graphics_Gdi",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_System_Threading",
-    "Win32_System_Registry",
 ] }
-eframe = { version = "0.31", default-features = false, features = ["glow", "accesskit", "default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "accesskit"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
-    "Win32_System_Ioctl",
-    "Win32_Security",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_Services",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
-    "Win32_System_Ole",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -56,3 +49,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Registry",
     "Win32_Networking_WinHttp",
 ] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

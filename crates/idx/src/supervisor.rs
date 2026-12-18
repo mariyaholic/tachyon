@@ -13,8 +13,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
-
 use tachyon_core::config::Config;
 use tachyon_core::db::{list_volumes, open_writer, record_event, upsert_volume};
 use tachyon_core::excludes::Excludes;
@@ -446,7 +444,7 @@ fn supervise(
         }
         let (arrived, removed) = diff_drive_masks(mask, now_mask);
         mask = now_mask;
-        let now = Utc::now().timestamp();
+        let now = crate::unix_now();
         for letter in removed {
             let prefix = format!("{}:", letter.to_ascii_lowercase());
             pending.retain(|k, _| !k.starts_with(&prefix));
@@ -491,7 +489,7 @@ fn reconcile_at_start(
     drives: &[VolumeInfo],
     mask: u32,
 ) -> Result<()> {
-    let now = Utc::now().timestamp();
+    let now = crate::unix_now();
     for v in list_volumes(conn)? {
         let Some(letter) = drive_letter(&v.mount) else {
             continue;
@@ -533,7 +531,7 @@ fn record_worker_error(conn: &rusqlite::Connection, mount: &str, reason: &str) -
         )
         .map_err(tachyon_core::db::map_sqlite_err)?;
     }
-    record_event(conn, Utc::now().timestamp(), vol, "error", reason)
+    record_event(conn, crate::unix_now(), vol, "error", reason)
 }
 
 /// Walk-mode worker: index the folder, then rescan every `rescan` until stopped.
@@ -560,7 +558,7 @@ pub fn run_walk_volume(
             &mut conn,
             Path::new(&entry.mount),
             &opts,
-            Utc::now().timestamp(),
+            crate::unix_now(),
             &|| stop.is_stopped(),
         )?;
         if report.cancelled {

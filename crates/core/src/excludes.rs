@@ -61,13 +61,25 @@ impl Excludes {
 }
 
 fn user_match(name: &str, full_path: &str, excludes: &[String]) -> Option<String> {
+    if excludes.is_empty() {
+        return None;
+    }
     let name_lower = name.to_ascii_lowercase();
-    let path_lower = full_path.replace('\\', "/").to_ascii_lowercase();
+    let path_lower = if full_path.contains('\\') {
+        full_path.replace('\\', "/").to_ascii_lowercase()
+    } else {
+        full_path.to_ascii_lowercase()
+    };
     for raw_pat in excludes {
-        let pat = raw_pat.trim().replace('\\', "/").to_ascii_lowercase();
-        if pat.is_empty() {
+        let trimmed = raw_pat.trim();
+        if trimmed.is_empty() {
             continue;
         }
+        let pat = if trimmed.contains('\\') {
+            trimmed.replace('\\', "/").to_ascii_lowercase()
+        } else {
+            trimmed.to_ascii_lowercase()
+        };
         if glob_match(&pat, &name_lower) || glob_match(&pat, &path_lower) {
             return Some(raw_pat.clone());
         }
@@ -75,44 +87,80 @@ fn user_match(name: &str, full_path: &str, excludes: &[String]) -> Option<String
     None
 }
 
+/// Pre-split ASCII default patterns paired with their canonical label from [`DEFAULT`].
+const DEFAULT_SINGLE: [(&str, &str); 4] = [
+    ("$Recycle.Bin", "$recycle.bin"),
+    ("System Volume Information", "system volume information"),
+    ("node_modules", "node_modules"),
+    (".git", ".git"),
+];
+
+const DEFAULT_MULTI: [(&str, &[&str]); 3] = [
+    (r"\Windows\WinSxS", &["windows", "winsxs"]),
+    (r"\Windows\Installer", &["windows", "installer"]),
+    (r"\AppData\Local\Temp", &["appdata", "local", "temp"]),
+];
+
 /// Returns the default pattern that matches `rel_path`, if any.
 pub fn default_match(rel_path: &str) -> Option<&'static str> {
-    let comps: Vec<String> = components(rel_path);
-    for pat in DEFAULT {
-        if let Some(seq) = pat.strip_prefix('\\') {
-            let want = components(seq);
-            if !want.is_empty() && comps.windows(want.len()).any(|w| w == want.as_slice()) {
-                return Some(pat);
-            }
-        } else {
-            let want = crate::fold::key(pat);
-            if comps.contains(&want) {
+    // Check single-component defaults and multi-component sequences in one zero-allocation pass.
+    // All DEFAULT patterns are pure ASCII, so `eq_ignore_ascii_case` matches exact NFC folded form
+    // (no non-ASCII code point folds to an ASCII letter or punctuation).
+    let mut prev2: Option<&str> = None;
+    let mut prev1: Option<&str> = None;
+    let mut multi_hit: Option<&'static str> = None;
+
+    for comp in rel_path.split(['\\', '/']).filter(|c| !c.is_empty()) {
+        for &(pat, needle) in &DEFAULT_SINGLE {
+            if comp.eq_ignore_ascii_case(needle) {
                 return Some(pat);
             }
         }
+        if multi_hit.is_none() {
+            for &(pat, seq) in &DEFAULT_MULTI {
+                let matched = match seq {
+                    [a, b] => {
+                        comp.eq_ignore_ascii_case(b)
+                            && prev1.is_some_and(|p| p.eq_ignore_ascii_case(a))
+                    }
+                    [a, b, c] => {
+                        comp.eq_ignore_ascii_case(c)
+                            && prev1.is_some_and(|p| p.eq_ignore_ascii_case(b))
+                            && prev2.is_some_and(|p| p.eq_ignore_ascii_case(a))
+                    }
+                    _ => false,
+                };
+                if matched {
+                    multi_hit = Some(pat);
+                    break;
+                }
+            }
+        }
+        prev2 = prev1;
+        prev1 = Some(comp);
     }
-    None
+    multi_hit
 }
 
-fn components(path: &str) -> Vec<String> {
-    path.split(['\\', '/'])
-        .filter(|c| !c.is_empty())
-        .map(crate::fold::key)
-        .collect()
-}
-
-/// `*` and `?` glob over chars.
+/// `*` and `?` glob over chars, with a zero-allocation byte fast path for ASCII.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_slice(pattern.as_bytes(), text.as_bytes(), b'*', b'?');
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    glob_match_slice(&p, &t, '*', '?')
+}
+
+fn glob_match_slice<T: Copy + PartialEq>(p: &[T], t: &[T], star: T, qmark: T) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == qmark || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == star {
             star_p = Some(pi);
             star_t = ti;
             pi += 1;
@@ -124,7 +172,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
     pi == p.len()

@@ -2,9 +2,7 @@
 
 use std::ops::Range;
 
-use unicode_normalization::char::is_combining_mark;
-
-use tachyon_core::fold;
+use tachyon_core::fold::{self, is_combining_mark};
 use tachyon_core::query_lang::QueryPlan;
 
 /// One base character with its combining marks. Folding runs per cluster, so a match found in the
@@ -51,6 +49,12 @@ fn clusters(name: &str) -> Vec<Cluster> {
 /// start when there is one), or, for a single-word query that is no substring, the acronym or
 /// in-order letters. Ranges are sorted, non-overlapping and on char boundaries.
 pub fn match_spans(name: &str, plan: &QueryPlan) -> Vec<Range<usize>> {
+    if name.is_empty() {
+        return Vec::new();
+    }
+    if name.is_ascii() {
+        return match_spans_ascii(name, plan);
+    }
     let cl = clusters(name);
     if cl.is_empty() {
         return Vec::new();
@@ -93,6 +97,92 @@ pub fn match_spans(name: &str, plan: &QueryPlan) -> Vec<Range<usize>> {
         if q.len() >= 2 {
             if let Some(idx) = acronym_clusters(&cl, &q).or_else(|| subsequence_clusters(&cl, &q)) {
                 spans.extend(idx.into_iter().map(|i| cl[i].start..cl[i].end));
+            }
+        }
+    }
+    merge(spans)
+}
+
+fn is_ascii_word_start(bytes: &[u8], i: usize) -> bool {
+    let b = bytes[i];
+    if !b.is_ascii_alphanumeric() {
+        return false;
+    }
+    if i == 0 {
+        return true;
+    }
+    let p = bytes[i - 1];
+    !p.is_ascii_alphanumeric()
+        || (p.is_ascii_lowercase() && b.is_ascii_uppercase())
+        || (p.is_ascii_alphabetic() != b.is_ascii_alphabetic())
+}
+
+fn match_spans_ascii(name: &str, plan: &QueryPlan) -> Vec<Range<usize>> {
+    let bytes = name.as_bytes();
+    let folded = fold::search_key_cow(name);
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut matched_any = false;
+    for term in plan.name_terms() {
+        if term.is_empty() || !term.is_ascii() {
+            continue;
+        }
+        let mut best: Option<Range<usize>> = None;
+        for (s, m) in folded.match_indices(term) {
+            let range = s..s + m.len();
+            if best.is_none() {
+                best = Some(range.clone());
+            }
+            if is_ascii_word_start(bytes, s) {
+                best = Some(range);
+                break;
+            }
+        }
+        if let Some(range) = best {
+            spans.push(range);
+            matched_any = true;
+        }
+    }
+
+    if !matched_any && plan.words.len() == 1 && plan.phrases.is_empty() && plan.words[0].is_ascii()
+    {
+        let q: Vec<u8> = plan.words[0]
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        if q.len() >= 2 {
+            let fb = folded.as_bytes();
+            let mut hits = Vec::with_capacity(q.len());
+            let mut pos = 0usize;
+            let mut ok = true;
+            for &qb in &q {
+                let found = (pos..fb.len()).find(|&i| is_ascii_word_start(bytes, i) && fb[i] == qb);
+                if let Some(i) = found {
+                    hits.push(i..i + 1);
+                    pos = i + 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                spans.extend(hits);
+            } else {
+                hits.clear();
+                let mut pos = 0usize;
+                let mut ok = true;
+                for &qb in &q {
+                    if let Some(rel) = fb[pos..].iter().position(|&b| b == qb) {
+                        let i = pos + rel;
+                        hits.push(i..i + 1);
+                        pos = i + 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    spans.extend(hits);
+                }
             }
         }
     }

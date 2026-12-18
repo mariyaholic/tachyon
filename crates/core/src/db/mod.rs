@@ -68,7 +68,9 @@ pub fn open_writer(db_path: &Path, busy_timeout_ms: u64) -> Result<Connection> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA cache_size = -2048;
+         PRAGMA cache_size = -8192;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA wal_autocheckpoint = 4000;
          PRAGMA foreign_keys = ON;",
     )
     .map_err(map_sqlite_err)?;
@@ -86,6 +88,15 @@ pub fn open_readonly(db_path: &Path, busy_timeout_ms: u64) -> Result<Connection>
             db_path.display()
         )));
     }
+    // A crash between creating the file and the first migration leaves a 0-byte file. SQLite
+    // accepts it as an empty database, so every later read would fail with "no such table" from
+    // deep inside a query. Say what it is; the indexer rebuilds on its next start.
+    if std::fs::metadata(db_path).is_ok_and(|m| m.len() == 0) {
+        return Err(Error::Refused(format!(
+            "index database at {} is empty (0 bytes); it is rebuilt at the next indexer start",
+            db_path.display()
+        )));
+    }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(db_path, flags).map_err(map_sqlite_err)?;
     conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
@@ -94,7 +105,8 @@ pub fn open_readonly(db_path: &Path, busy_timeout_ms: u64) -> Result<Connection>
     crate::fold::register(&conn).map_err(map_sqlite_err)?;
     conn.execute_batch(
         "PRAGMA query_only = 1;
-         PRAGMA cache_size = -2048;",
+         PRAGMA cache_size = -2048;
+         PRAGMA temp_store = MEMORY;",
     )
     .map_err(map_sqlite_err)?;
     Ok(conn)
@@ -133,19 +145,20 @@ pub fn upsert_volume(
 }
 
 pub fn get_volume(conn: &Connection, volume_id: i64) -> Result<Option<VolumeRow>> {
-    conn.query_row(
-        "SELECT id, mount, serial, mode, journal_id, next_usn, root_frn, indexed_at, state
-         FROM tachyon_volumes WHERE id = ?1",
-        [volume_id],
-        row_to_volume,
-    )
-    .optional()
-    .map_err(map_sqlite_err)
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, mount, serial, mode, journal_id, next_usn, root_frn, indexed_at, state
+             FROM tachyon_volumes WHERE id = ?1",
+        )
+        .map_err(map_sqlite_err)?;
+    stmt.query_row([volume_id], row_to_volume)
+        .optional()
+        .map_err(map_sqlite_err)
 }
 
 pub fn list_volumes(conn: &Connection) -> Result<Vec<VolumeRow>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT id, mount, serial, mode, journal_id, next_usn, root_frn, indexed_at, state
              FROM tachyon_volumes ORDER BY id ASC",
         )
@@ -231,6 +244,11 @@ pub fn resolve_frn_path(
         return Ok(hit.to_string());
     }
 
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT parent_frn, name FROM tachyon_files WHERE volume_id = ?1 AND frn = ?2",
+        )
+        .map_err(map_sqlite_err)?;
     let mut chain: Vec<(i64, String)> = Vec::new();
     let mut cur = frn;
     let mut base_prefix = mount.to_string();
@@ -244,12 +262,8 @@ pub fn resolve_frn_path(
             base_prefix = cached.to_string();
             break;
         }
-        let row: Option<(i64, String)> = conn
-            .query_row(
-                "SELECT parent_frn, name FROM tachyon_files WHERE volume_id = ?1 AND frn = ?2",
-                params![volume_id, cur],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        let row: Option<(i64, String)> = stmt
+            .query_row(params![volume_id, cur], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .map_err(map_sqlite_err)?;
         let Some((parent_frn, name)) = row else {
@@ -272,23 +286,19 @@ pub fn resolve_frn_path(
 }
 
 pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO tachyon_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![key, value],
     )
+    .and_then(|mut s| s.execute(params![key, value]))
     .map_err(map_sqlite_err)?;
     Ok(())
 }
 
 pub fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT value FROM tachyon_meta WHERE key = ?1",
-        [key],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(map_sqlite_err)
+    conn.prepare_cached("SELECT value FROM tachyon_meta WHERE key = ?1")
+        .and_then(|mut s| s.query_row([key], |r| r.get(0)).optional())
+        .map_err(map_sqlite_err)
 }
 
 pub fn map_sqlite_err(err: rusqlite::Error) -> Error {

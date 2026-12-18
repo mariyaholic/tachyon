@@ -2,6 +2,21 @@
 
 ## Threads
 
+### gui-index-hardening (open)
+- From→To: freebuff.impl → reviewer
+- Done: palette program walk moved off the UI thread (one background load, generation guard, requery on arrival); every egui `Visuals` colour field now takes a `theme.rs` token; a 0-byte index is refused with a named error and an index that opens but cannot be read shows "the index cannot be read" instead of "nothing is indexed yet"; new `crates/core/tests/db_damage.rs` covers 0-byte, foreign and partially written ledgers; `docs/state-machines.md` gains G-P11, G-P12, G-I5 and the walk commit-crash note
+- Next: review; run the Windows binary on real Windows (Wine could not run here, see below); measure the async program list on a 1.6M-name drive
+- Files: crates/app/src/palette.rs, crates/app/src/window/{mod,ui}.rs, crates/core/src/db/mod.rs, crates/core/tests/db_damage.rs, docs/state-machines.md
+- Verify: fmt --check; clippy host and x86_64-pc-windows-gnu (both 0 warnings); cargo test --workspace; host release stress run (numbers in the PR)
+- Blockers: no root in this container, so real mingw-w64 and Wine could not be installed. Wine 9.0 was extracted from the Ubuntu pool and its loader runs, but the loader resolves `wineserver` at its compiled path `/usr/lib/wine`, which cannot be created without root. Windows code is compile-checked (clippy, windows target) and not run.
+
+- From→To: gemini.impl → reviewer
+- Done: debloated dependencies and release profile (thin LTO, single codegen unit, symbol stripping, dropped eframe default_fonts, unused clap/rusqlite/windows/windows-sys features, and unused crate deps in idx and app); hillclimbed disk read and query performance (parallel pipelined walk with FindFirstFileExW/dev-ino traversal, key-ordered fresh chunk writes, read-only diff before write lock on rebuilds, paced YieldPacer, prepared statement caching, zero-allocation fold/excludes/rank/program checks, FTS5 prefix anchor, batched stat_pass, and POSIX join_child_path fix); fixed implicit state machine gaps G-V14, G-V15, G-V16, G-P13, and G-I6 with unit tests and updated `docs/state-machines.md` and `LEARNINGS.md`
+- Next: wait for Windows CI on PR #17 and merge into main
+- Files: Cargo.toml, Cargo.lock, crates/core/src/{db/mod,excludes,fold,paths,programs,query,rank}.rs, crates/idx/{Cargo.toml,src/{initial,lib,main,migrate,stat_pass,supervisor,usn,usn_live,walk}.rs}, crates/app/{Cargo.toml,src/{palette,text,window/{mod,ui}}.rs}, docs/state-machines.md, WORKSTACK.md, LEARNINGS.md
+- Verify: cargo fmt --all --check; cargo clippy --workspace --all-targets -- -D warnings; cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings; cargo test --workspace; release benchmark on 40,600-entry corpus (fresh walk 9,383 ms -> 2,745 ms, rebuild 11,026 ms -> 282 ms, stripped binaries -18%/-17%)
+- Blockers: none
+
 ### installer-and-updates (open)
 - From→To: gemini.scout → orchestrator
 - Done: updated README.md intro, palette window icon notes, install instructions, and updates section; updated docs/settings.md with update_check key and tachyon-ui.sqlite update state caching; added section 8 Update check in docs/state-machines.md with states, transition rules, and concurrency guarantees; added installer-and-updates thread in WORKSTACK.md

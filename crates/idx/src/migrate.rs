@@ -15,7 +15,7 @@ use tachyon_core::db::{
 use tachyon_core::exit::Result;
 use tachyon_core::fold::{self, FTS_FORM_KEY, FTS_FORM_SEARCH};
 
-pub const BATCH: usize = 512;
+pub const BATCH: usize = 4_096;
 
 /// Returns the number of names rewritten (0 when the form key already says `search2`).
 pub fn ensure_fts_names(conn: &mut Connection) -> Result<usize> {
@@ -28,7 +28,7 @@ pub fn ensure_fts_names(conn: &mut Connection) -> Result<usize> {
     loop {
         let batch: Vec<(i64, String)> = {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT rowid, name FROM tachyon_fts WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
                 )
                 .map_err(map_sqlite_err)?;
@@ -46,15 +46,17 @@ pub fn ensure_fts_names(conn: &mut Connection) -> Result<usize> {
         };
         last_rowid = last;
         let tx = conn.transaction().map_err(map_sqlite_err)?;
-        for (rowid, name) in &batch {
-            let fixed = fold::fts_name(name);
-            if fixed != *name {
-                tx.execute(
-                    "UPDATE tachyon_fts SET name = ?2 WHERE rowid = ?1",
-                    rusqlite::params![rowid, fixed],
-                )
+        {
+            let mut upd = tx
+                .prepare_cached("UPDATE tachyon_fts SET name = ?2 WHERE rowid = ?1")
                 .map_err(map_sqlite_err)?;
-                rewritten += 1;
+            for (rowid, name) in &batch {
+                let fixed = fold::search_key_cow(name);
+                if fixed.as_ref() != name.as_str() {
+                    upd.execute(rusqlite::params![rowid, fixed.as_ref()])
+                        .map_err(map_sqlite_err)?;
+                    rewritten += 1;
+                }
             }
         }
         tx.commit().map_err(map_sqlite_err)?;
@@ -76,7 +78,7 @@ pub fn ensure_fts_keyed(conn: &mut Connection) -> Result<usize> {
     loop {
         let batch: Vec<FtsRow> = {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT t.rowid, t.name, t.path, t.volume_id, t.frn, v.mode
                      FROM tachyon_fts t LEFT JOIN tachyon_volumes v ON v.id = t.volume_id
                      WHERE t.rowid > ?1 ORDER BY t.rowid LIMIT ?2",
@@ -105,25 +107,36 @@ pub fn ensure_fts_keyed(conn: &mut Connection) -> Result<usize> {
         };
         last_rowid = last.rowid;
         let tx = conn.transaction().map_err(map_sqlite_err)?;
-        for row in &batch {
-            let Some(mode) = row.mode.as_deref() else {
-                tx.execute("DELETE FROM tachyon_fts WHERE rowid = ?1", [row.rowid])
-                    .map_err(map_sqlite_err)?;
-                continue;
-            };
-            let key = fts_rowid(mode == "walk", row.volume_id, row.frn);
-            if key == row.rowid {
-                continue;
-            }
-            tx.execute("DELETE FROM tachyon_fts WHERE rowid = ?1", [row.rowid])
+        {
+            let mut del = tx
+                .prepare_cached("DELETE FROM tachyon_fts WHERE rowid = ?1")
                 .map_err(map_sqlite_err)?;
-            moved += tx
-                .execute(
+            let mut ins = tx
+                .prepare_cached(
                     "INSERT OR IGNORE INTO tachyon_fts (rowid, name, path, volume_id, frn)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![key, row.name, row.path, row.volume_id, row.frn],
                 )
                 .map_err(map_sqlite_err)?;
+            for row in &batch {
+                let Some(mode) = row.mode.as_deref() else {
+                    del.execute([row.rowid]).map_err(map_sqlite_err)?;
+                    continue;
+                };
+                let key = fts_rowid(mode == "walk", row.volume_id, row.frn);
+                if key == row.rowid {
+                    continue;
+                }
+                del.execute([row.rowid]).map_err(map_sqlite_err)?;
+                moved += ins
+                    .execute(rusqlite::params![
+                        key,
+                        row.name,
+                        row.path,
+                        row.volume_id,
+                        row.frn
+                    ])
+                    .map_err(map_sqlite_err)?;
+            }
         }
         tx.commit().map_err(map_sqlite_err)?;
     }
