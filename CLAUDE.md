@@ -1,4 +1,3 @@
-
 <!-- uika:claude:begin -->
 @AGENTS.md
 
