@@ -1,0 +1,33 @@
+{
+  "build": "Pages prototype for v1.2.2",
+  "environment": "Browser playback on this device",
+  "index": "54 sample entries on C:, D: and E:",
+  "inputTiming": "Scripted intervals in milliseconds. The final edit adds the filter in one step.",
+  "captureMethod": "Hand-authored query sequence. Live Windows release capture pending.",
+  "steps": [
+    {
+      "query": "s",
+      "intervalMs": 0
+    },
+    {
+      "query": "sc",
+      "intervalMs": 287
+    },
+    {
+      "query": "sco",
+      "intervalMs": 224
+    },
+    {
+      "query": "scor",
+      "intervalMs": 318
+    },
+    {
+      "query": "score",
+      "intervalMs": 265
+    },
+    {
+      "query": "score ext:pdf",
+      "intervalMs": 1150
+    }
+  ]
+}

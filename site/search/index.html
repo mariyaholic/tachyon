@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Smart Search | Tachyon</title>
+  <meta name="description" content="Try name and metadata filters, check Smart Search rules and compare five palette color families.">
+  <meta property="og:title" content="Smart Search | Tachyon">
+  <meta property="og:description" content="Try name and metadata filters, check Smart Search rules and compare five palette color families.">
+  <meta property="og:image" content="../assets/images/og-tachyon.svg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <link rel="icon" href="../assets/images/tachyon-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../styles/tokens.css">
+  <link rel="stylesheet" href="../styles/site.css">
+  <link rel="stylesheet" href="../styles/previews.css">
+  <script type="module" src="../scripts/site.mjs"></script>
+</head>
+<body data-page="search">
+  <header class="bar">
+    <a class="brand" href="../"><img width="26" height="26" src="../assets/images/tachyon-mark.svg" alt="">Tachyon</a>
+    <button id="menu" aria-controls="routes" aria-expanded="false">Menu</button>
+    <nav id="routes" aria-label="Main">
+      <a href="../">Try</a>
+      <a href="../trace/">Trace</a>
+      <a href="../search/" aria-current="page">Search</a>
+      <a href="../install/">Install</a>
+      <a href="https://mariyaholic.github.io/docs/tachyon/">Manual <span aria-hidden="true">↗</span></a>
+    </nav>
+    <button id="theme"><svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18z"/></svg><span>Light</span></button>
+  </header>
+  <p hidden id="error" role="alert">The browser could not load the sample data. Reload this page over HTTP or HTTPS.</p>
+  <main class="wrap">
+    <h1>Smart Search</h1>
+    <div class="split explanation">
+      <p class="lead">Tachyon puts literal matches first. With 5 or more hits after filtering, it skips fuzzy search.</p>
+      <p>With fewer than 5 hits, Tachyon can add up to 8 suggestions under <strong>Close matches</strong>. It checks initials, letters in order, typos and folder names. It allows one edit for 4 to 7 characters and up to two for longer terms.</p>
+    </div>
+    <section>
+      <h2>Search operators</h2>
+      <p>Choose a query to run it in the browser sample index. Compare <a href="../?q=scope"><code>scope</code></a> with <a href="../?q=score"><code>score</code></a> to see the five-hit cutoff.</p>
+      <div class="operators">
+        <a href="../?q=score"><code>score</code><span>Name fragment</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=%22studio%20session%22"><code>"studio session"</code><span>Exact phrase</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=report%20-draft"><code>report -draft</code><span>Excluded word</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=ext%3Apdf%3Bdocx"><code>ext:pdf;docx</code><span>PDF or Word files</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=size%3A%3E100mb"><code>size:&gt;100mb</code><span>Over 100 MB</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=size%3A10mb..1gb"><code>size:10mb..1gb</code><span>10 MB through 1 GB</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=dm%3A2026-10"><code>dm:2026-10</code><span>Modified in October 2026</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=dm%3Atoday"><code>dm:today</code><span>Modified today</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=kind%3Afile"><code>kind:file</code><span>Files only</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=kind%3Adir"><code>kind:dir</code><span>Folders only</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=hidden%3Ayes"><code>hidden:yes</code><span>Include hidden entries</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=vsc"><code>vsc</code><span>Initials</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=resme"><code>resme</code><span>One missing letter</span><span aria-hidden="true">→</span></a>
+        <a href="../?q=downloads%20resume"><code>downloads resume</code><span>Folder and filename</span><span aria-hidden="true">→</span></a>
+      </div>
+    </section>
+    <section>
+      <h2>Five Theme Families</h2>
+      <p>These previews use the app’s color tokens. Live Windows screenshots are pending. Switch the site between light and dark to see both faces.</p>
+      <div class="split previews">
+        <div>
+          <div class="controls" id="families" role="group" aria-label="Theme family">
+            <button aria-pressed="true">uika</button>
+            <button aria-pressed="false">tachyon</button>
+            <button aria-pressed="false">astra</button>
+            <button aria-pressed="false">pine</button>
+            <button aria-pressed="false">midnight</button>
+          </div>
+          <p>In <code>tachyon.toml</code></p>
+          <pre id="setting" aria-live="polite">theme_family = "uika"</pre>
+        </div>
+        <div class="mock" data-family="uika">
+          <div class="query"><svg class="lens" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg> score</div>
+          <div id="preview"></div>
+          <div class="status">5 literal matches</div>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

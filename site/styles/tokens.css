@@ -1,0 +1,74 @@
+@font-face {
+  font-family: Anybody;
+  src: url("../assets/fonts/anybody.woff2") format("woff2");
+  font-weight: 800 900;
+  font-style: italic;
+  font-stretch: 50% 150%;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: Archivo;
+  src: url("../assets/fonts/archivo.woff2") format("woff2");
+  font-weight: 400 600;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "CMU Typewriter Text";
+  src: url("../assets/fonts/cmu-typewriter-text.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+
+:root {
+  --display: Anybody, "Arial Black", Impact, sans-serif;
+  --body: "Archivo", "Segoe UI", system-ui, sans-serif;
+  --ui: "Archivo", "Segoe UI", Meiryo, system-ui, sans-serif;
+  --mono: "CMU Typewriter Text", "Courier New", monospace;
+  --row-height: 40px;
+  --window-width: 680px;
+  --window-height: 440px;
+  --footer-height: 22px;
+  --radius-none: 0;
+  --radius-bar: 1px;
+  --radius-row: 4px;
+  --space-bar: 3px;
+  --space-gap: 6px;
+  --space-edge: 8px;
+  --space-meta: 10px;
+  --space-frame: 12px;
+  color-scheme: dark;
+  --ground: #110c0a;
+  --panel: #1a1310;
+  --panel-2: #231a15;
+  --input: #0d0908;
+  --line: #3b2b22;
+  --line-strong: #5a4232;
+  --accent: #b5dc3c;
+  --accent-bright: #d3f07a;
+  --on-accent: #110c0a;
+  --secondary: #ec7d88;
+  --bright: #f4f0e8;
+  --lining: #f08a6c;
+  --text: #e6dfd4;
+  --muted: #a8998a;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --ground: #f6f3ec;
+  --panel: #fffdf9;
+  --panel-2: #f0ebe1;
+  --input: #ece6da;
+  --line: #ddd3c2;
+  --line-strong: #b9a88f;
+  --accent: #4c6a0e;
+  --accent-bright: #3e5709;
+  --on-accent: #fffdf9;
+  --secondary: #a3303f;
+  --bright: #2a1a12;
+  --lining: #a8321f;
+  --text: #3a2a20;
+  --muted: #6b5a4c;
+}

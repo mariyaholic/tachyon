@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Windows file search | Tachyon</title>
+  <meta name="description" content="Try Tachyon with a sample index of Windows files. Search names, paths, extensions, sizes and dates.">
+  <meta property="og:title" content="Windows file search | Tachyon">
+  <meta property="og:description" content="Try Tachyon with a sample index of Windows files. Search names, paths, extensions, sizes and dates.">
+  <meta property="og:image" content="./assets/images/og-tachyon.svg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <link rel="icon" href="./assets/images/tachyon-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles/tokens.css">
+  <link rel="stylesheet" href="./styles/site.css">
+
+  <script type="module" src="./scripts/site.mjs"></script>
+</head>
+<body data-page="try">
+  <header class="bar">
+    <a class="brand" href="./"><img width="26" height="26" src="./assets/images/tachyon-mark.svg" alt="">Tachyon</a>
+    <button id="menu" aria-controls="routes" aria-expanded="false">Menu</button>
+    <nav id="routes" aria-label="Main">
+      <a href="./" aria-current="page">Try</a>
+      <a href="./trace/">Trace</a>
+      <a href="./search/">Search</a>
+      <a href="./install/">Install</a>
+      <a href="https://mariyaholic.github.io/docs/tachyon/">Manual <span aria-hidden="true">↗</span></a>
+    </nav>
+    <button id="theme"><svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18z"/></svg><span>Light</span></button>
+  </header>
+  <p hidden id="error" role="alert">The browser could not load the sample data. Reload this page over HTTP or HTTPS.</p>
+  <main class="home">
+    <div class="stage">
+      <div id="opening">
+        <div class="field" aria-hidden="true">
+          <svg class="velocity" aria-hidden="true" viewBox="0 0 160 640" preserveAspectRatio="none"><path fill="#b5dc3c" d="M154 0h6L17 640H0z"/></svg>
+          <div id="matrix"></div>
+        </div>
+        <div class="intro">
+          <div class="platform"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 15 15" fill="currentColor"><path d="M0 0h7v7H0zM8 0h7v7H8zM0 8h7v7H0zM8 8h7v7H8z"/></svg> Windows file search</div>
+          <h1>Tachyon</h1>
+          <p>Find a file before you finish typing.</p>
+          <button class="primary" id="try" aria-controls="palette" disabled><svg class="lens" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg> Try a search</button>
+          <div class="shortcut">Desktop shortcut <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd></div>
+        </div>
+      </div>
+      <section class="palette" id="palette" aria-label="Sample index" hidden>
+        <div class="edge"></div>
+        <div class="panel-top">
+          <strong>Sample index</strong>
+          <button id="focus">Focus view</button><button id="hide">Hide</button>
+        </div>
+        <div class="query"><svg class="lens" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="q" type="text" aria-label="Search sample files" role="combobox" aria-controls="results" aria-expanded="true" autocomplete="off" spellcheck="false" placeholder="Try score or ext:pdf"></div>
+        <div id="results" role="listbox" aria-label="Files"></div>
+        <output id="details" hidden></output>
+        <div class="status"><span id="count" role="status"></span><span>↑ ↓ Select &nbsp; Enter Details &nbsp; Esc Back</span></div>
+      </section>
+    </div>
+    <footer class="home-foot">
+      <span>Browser sample index <span class="dot">/</span> Zero disk access</span>
+      <a href="./trace/">Search trace <span aria-hidden="true">→</span></a>
+      <a href="./install/#downloads">Download v1.2.2 <span aria-hidden="true">↓</span></a>
+    </footer>
+  </main>
+</body>
+</html>
