@@ -1,87 +1,81 @@
-import {loadFiles, loadJSON, fileRow, search} from './index.mjs'
+import {search, fileRow} from './index.mjs'
 
 const $ = id => document.getElementById(id)
 
-function drawTimeline(steps) {
+function drawTimeline(files, steps) {
   const svg = $('timeline')
-  const total = steps.reduce((sum, step) => sum + step.intervalMs, 0)
-  let elapsed = 0
-  function element(tag, attributes, text) {
-    const node = document.createElementNS('http://www.w3.org/2000/svg', tag)
-    for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value)
-    if (text) node.textContent = text
-    svg.append(node)
-    return node
+  function draw(tag, attributes, label = '') {
+    const el = document.createElementNS(svg.namespaceURI, tag)
+    for (const [key, value] of Object.entries(attributes)) el.setAttribute(key, value)
+    el.textContent = label
+    svg.append(el)
+    return el
   }
-  element('path', {d: 'M60 140H1140', stroke: 'var(--line-strong)', 'stroke-width': 3})
-  return steps.map(({query, intervalMs}, i) => {
+  const hits = steps.map(step => search(files, step.query).literal.length)
+  const peak = Math.max(...hits)
+  const bars = []
+  let elapsed = 0, path = 'M0 214'
+  // Equal detents for the six edits. Labels show cumulative scripted time.
+  steps.forEach(({query, intervalMs}, i) => {
     elapsed += intervalMs
-    const x = 60 + 1080 * elapsed / total
-    const anchor = i === steps.length - 1 ? 'end' : 'middle'
-    const attrs = {x, 'text-anchor': anchor, fill: 'currentColor'}
-    element('text', {...attrs, y: 70}, query)
-    element('text', {...attrs, y: 230}, elapsed + ' ms')
-    const item = document.createElement('li')
-    item.textContent = query + ' · ' + elapsed + ' ms'
-    $('timestamps').append(item)
-    return element('path', {d: 'M' + (x - 15) + ' 176l20 -72h11l-20 72z'})
+    const x = 100 + i * 200
+    const y = Math.round(192 - 122 * hits[i] / peak)
+    const attrs = {x, 'text-anchor':'middle'}
+    draw('text', {...attrs, y:31}, query)
+    draw('text', {...attrs, y:259}, elapsed + ' ms')
+    bars.push(draw('rect', {x:x-40, y, width:80, height:214-y}))
+    draw('text', {x:x+50, y:y+10, class:'hits'}, hits[i])
+    draw('path', {d:'M' + x + ' 42V226', stroke:'#a8998a', 'stroke-dasharray':'4 8'})
+    path += 'H' + (x-40) + 'V' + y + 'h80V214'
   })
+  draw('path', {d:path + 'H1200', fill:'none', stroke:'#b5dc3c', 'stroke-width':2})
+  const head = draw('path', {d:'M-11 0H11L0 14Z M0 0V280 M-11 280H11L0 266Z', stroke:'#d3f07a', fill:'#d3f07a','stroke-width':3})
+  return position => {
+    bars.forEach((bar,i) => bar.setAttribute('fill', i === position ? '#b5dc3caa' : '#b5dc3c35'))
+    head.setAttribute('transform', 'translate(' + (100 + position * 200) + ' 0)')
+  }
 }
 
-export async function start() {
-  const [files, trace] = await Promise.all([loadFiles(), loadJSON('../assets/fixtures/trace.json')])
-  for (const [key, label] of Object.entries({build: 'Build', environment: 'Environment',
-    index: 'Index', inputTiming: 'Input timing', captureMethod: 'Capture method'})) {
-    const term = document.createElement('dt'), value = document.createElement('dd')
-    term.textContent = label
-    value.textContent = trace[key]
-    $('provenance').append(term, value)
-  }
+export function start(files, {steps}) {
+  const paint = drawTimeline(files, steps)
+  let position = 0, playing = false, timer, due, remaining
 
-  const {steps} = trace
-  const markers = drawTimeline(steps)
-  let position = -1, playing = false, timer, due, remaining
   function controls() {
     const active = document.activeElement
     $('play').disabled = playing
     $('pause').disabled = !playing
     $('step').disabled = position === steps.length - 1
-    $('reset').disabled = position < 0 && !playing
-    if (active?.disabled) $(playing ? 'pause' : 'play').focus({preventScroll: true})
+    $('reset').disabled = !position && !playing
+    if (active?.disabled) $(playing ? 'pause' : 'play').focus({preventScroll:true})
   }
-  function render() {
-    const step = steps[position]
-    $('typed').textContent = step?.query || 'Ready'
-    $('position').textContent = (position + 1) + ' / ' + steps.length
-    $('interval').textContent = step ? step.intervalMs + ' ms' : 'Pending'
-    $('response').textContent = 'Pending'
-    $('matches').replaceChildren()
-    $('summary').textContent = 'Press Play or Step to begin.'
-    markers.forEach((marker, i) => marker.setAttribute('fill', i === position ? 'var(--accent)' : 'var(--muted)'))
-    if (!step) return
+  function select(index) {
+    clearTimeout(timer)
+    position = index
+    const {query, intervalMs} = steps[index]
+    $('scrub').value = index + 1
+    $('scrub').setAttribute('aria-valuetext', 'Step ' + (index + 1) + ', ' + query)
+    $('typed').textContent = query
+    $('position').textContent = 'STEP ' + (index + 1) + ' / ' + steps.length
+    $('interval').textContent = intervalMs + ' ms'
     const start = performance.now()
-    const {literal, close} = search(files, step.query)
+    const {literal, close} = search(files, query)
     const duration = performance.now() - start
-    $('response').textContent = duration < 0.01 ? '< 0.01 ms' : duration.toFixed(2) + ' ms'
-    for (const file of literal.slice(0, 5)) $('matches').append(fileRow(file, step.query))
-    $('summary').textContent = literal.length + ' literal · ' + close.length + ' close · ' + Math.min(literal.length, 5) + ' shown'
-  }
-  function advance() {
-    position++
-    render()
-    remaining = steps[position + 1]?.intervalMs
+    $('response').textContent = duration < .01 ? '< 0.01 ms' : duration.toFixed(2) + ' ms'
+    $('matches').replaceChildren(...literal.concat(close).slice(0, 4).map(file => fileRow(file, query)))
+    $('summary').textContent = literal.length + ' literal · ' + close.length + ' close'
+    paint(index)
+    remaining = steps[index + 1]?.intervalMs
     if (remaining === undefined) playing = false
     if (playing) schedule()
     controls()
   }
   function schedule() {
     due = performance.now() + remaining
-    timer = setTimeout(advance, remaining)
+    timer = setTimeout(() => select(position + 1), remaining)
   }
   $('play').onclick = () => {
     playing = true
-    if (position === steps.length - 1) position = -1
-    if (position < 0) advance()
+    if (position === steps.length - 1) select(0)
     else schedule()
     controls()
   }
@@ -91,18 +85,12 @@ export async function start() {
     remaining = Math.max(0, due - performance.now())
     controls()
   }
-  $('step').onclick = () => {
-    clearTimeout(timer)
+  function seek(index) {
     playing = false
-    advance()
+    select(index)
   }
-  $('reset').onclick = () => {
-    clearTimeout(timer)
-    playing = false
-    position = -1
-    render()
-    controls()
-  }
-  render()
-  controls()
+  $('step').onclick = () => seek(position + 1)
+  $('reset').onclick = () => seek(0)
+  $('scrub').oninput = event => seek(Number(event.target.value) - 1)
+  select(0)
 }

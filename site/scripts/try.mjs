@@ -1,4 +1,4 @@
-import {loadFiles, search, fileRow, formatSize} from './index.mjs'
+import {search, fileRow, formatSize} from './index.mjs'
 
 const $ = selector => document.querySelector(selector)
 const reduced = matchMedia('(prefers-reduced-motion: reduce)')
@@ -16,38 +16,14 @@ function tween(duration, draw) {
   return () => cancelAnimationFrame(frame)
 }
 
-function compose(files) {
-  const matrix = $('#matrix')
-  for (let i = 0; i < 18; i++) {
-    const line = document.createElement('div')
-    line.className = 'line'
-    line.style.setProperty('--n', i)
-    for (const file of files.slice(i * 2, i * 2 + 2)) {
-      const entry = document.createElement('span')
-      entry.innerHTML = '<svg aria-hidden="true" viewBox="0 0 16 18" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2 1h7l5 5v11H2zM9 1v5h5M5 10h6M5 13h4"/></svg>'
-      entry.append(file.name)
-      if (file.name === 'score.pdf') {
-        entry.className = 'picked'
-        const info = document.createElement('small')
-        info.textContent = formatSize(file)
-        entry.append(info)
-      }
-      line.append(entry)
-    }
-    matrix.append(line)
-  }
-}
-
-export async function start() {
-  const files = await loadFiles()
-  compose(files)
-  const trigger = $('#try'), panel = $('#palette'), input = $('#q')
+export function start(files) {
+  const trigger = $('#opening'), panel = $('#palette'), input = $('#q')
   const list = $('#results'), detail = $('#details'), focus = $('#focus')
   const fill = document.createElement('div')
   fill.className = 'selection'
   fill.setAttribute('aria-hidden', 'true')
   let matches = [], rows = [], current = -1, painted = 0
-  let stopSlide, stopEdge, prior
+  let stopSlide, stopEdge, prior, drawnRow = 0
 
   function select(index, slide = false) {
     if (!rows.length) return
@@ -65,9 +41,10 @@ export async function start() {
     else if (y + height > list.scrollTop + list.clientHeight) list.scrollTop = y + height - list.clientHeight
 
     stopSlide?.()
-    const from = painted
-    const duration = slide && Math.abs(from - y) <= height * 3 ? 50 : 0
+    const from = painted, origin = drawnRow
+    const duration = slide && Math.abs(origin - target) <= 3 ? 50 : 0
     stopSlide = tween(duration, progress => {
+      drawnRow = origin + (target - origin) * progress
       painted = from + (y - from) * progress
       fill.style.transform = 'translateY(' + painted + 'px)'
     })
@@ -92,7 +69,8 @@ export async function start() {
     input.removeAttribute('aria-activedescendant')
     list.replaceChildren()
     if (matches.length) list.append(fill)
-    else list.innerHTML = '<p role="presentation">No matches. Try score or ext:pdf.</p>'
+    else list.innerHTML = files.length ? '<p role="presentation">No matches. Try another name or filter.</p>'
+      : '<p role="presentation">No drives indexed. Choose Yes in Disk indexing.</p>'
     rows = matches.map((file, i) => {
       if (i === literal.length) {
         const heading = document.createElement('div')
@@ -114,16 +92,23 @@ export async function start() {
       list.append(row)
       return row
     })
+    $('#sample').textContent = files.length + ' sample entries'
     $('#count').textContent = literal.length + ' literal' + (close.length ? ' · ' + close.length + ' close' : '')
     select(0)
   }
 
-  function open(query) {
+  function open(query, jump = true) {
     $('#opening').hidden = true
     panel.hidden = false
     input.value = query
     render()
-    input.focus()
+    if (jump) {
+      history.replaceState(null, '', location.pathname + location.search + '#try')
+      $('#try').scrollIntoView({behavior: reduced.matches ? 'instant' : 'smooth'})
+      input.focus({preventScroll: true})
+      input.select()
+    }
+    stopEdge?.()
     stopEdge = tween(70, progress => {
       $('.edge').style.transform = 'scaleX(' + progress + ')'
     })
@@ -132,12 +117,14 @@ export async function start() {
   function toggleFocus() {
     const entering = !prior
     if (entering) prior = {x: scrollX, y: scrollY, element: document.activeElement}
+    for (const el of document.querySelectorAll('.bar, main > :not(#try), #try > :not(.mount)')) el.inert = entering
     document.body.classList.toggle('quiet', entering)
+    focus.setAttribute('aria-pressed', entering)
     focus.textContent = entering ? 'Exit focus' : 'Focus view'
     if (entering) input.focus({preventScroll: true})
     else {
       prior.element.focus({preventScroll: true})
-      window.scrollTo(prior.x, prior.y)
+      window.scrollTo({left: prior.x, top: prior.y, behavior: 'instant'})
       prior = null
     }
   }
@@ -149,26 +136,39 @@ export async function start() {
     panel.hidden = true
     $('#opening').hidden = false
     trigger.focus()
-    if (location.search) history.replaceState(null, '', location.pathname)
+
   }
 
-  trigger.disabled = false
-  trigger.onclick = () => open('')
+  trigger.onclick = $('#shortcut').onclick = () => open(input.value)
   $('#hide').onclick = hide
   focus.onclick = toggleFocus
-  input.oninput = render
+  input.oninput = () => {
+    render()
+    const lamp = $('#gate')
+    lamp.classList.remove('flash')
+    if (!reduced.matches) {
+      void lamp.offsetWidth
+      lamp.classList.add('flash')
+    }
+  }
   input.onkeydown = event => {
     if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-    const page = Math.max(1, Math.floor(list.clientHeight / 40))
+    const page = Math.max(1, Math.floor(list.clientHeight / 48))
     const targets = {ArrowDown: current + 1, ArrowUp: current - 1, PageUp: current - page,
       PageDown: current + page, Home: 0, End: rows.length - 1}
     if (Object.hasOwn(targets, event.key)) {
       event.preventDefault()
-      select(targets[event.key], event.key.startsWith('Arrow'))
+      select(targets[event.key], true)
     } else if (event.key === 'Enter') showDetails()
   }
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && !panel.hidden && !event.isComposing) {
+    if (event.isComposing || $('#viewer').open) return
+    if (event.code === 'Space' && event.altKey && event.ctrlKey) {
+      event.preventDefault()
+      if (prior) toggleFocus()
+      open(input.value)
+    }
+    if (event.key === 'Escape' && !panel.hidden && (prior || panel.contains(event.target))) {
       if (prior) toggleFocus()
       else hide()
     }
@@ -181,5 +181,12 @@ export async function start() {
     if (!event.target.closest('button, output')) input.focus({preventScroll: true})
   })
   const query = new URLSearchParams(location.search).get('q')
-  if (query !== null) open(query)
+  open(query ?? input.value, false)
+  return {
+    open,
+    setFiles(next) {
+      files = next
+      if (!panel.hidden) render()
+    }
+  }
 }

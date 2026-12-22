@@ -26,26 +26,24 @@
 
   <script type="module" src="./scripts/site.mjs"></script>
 </head>
-<body data-page="">
+<body>
   <header class="bar">
     <a class="brand" href="./"><img width="26" height="26" src="./assets/images/tachyon-mark.svg" alt="">Tachyon</a>
     <button id="menu" aria-controls="routes" aria-expanded="false">Menu</button>
     <nav id="routes" aria-label="Main">
-      <a href="./">Try</a>
-      <a href="./trace/">Trace</a>
-      <a href="./search/">Search</a>
-      <a href="./install/">Install</a>
+      <a href="./#try">Try</a>
+      <a href="./#trace">Trace</a>
+      <a href="./#themes">Themes</a>
+      <a href="./#disks">Disks</a>
+      <a href="./#install">Install</a>
       <a href="https://mariyaholic.github.io/docs/tachyon/">Manual <span aria-hidden="true">↗</span></a>
     </nav>
     <button id="theme"><svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18z"/></svg><span>Light</span></button>
   </header>
-  <p hidden id="error" role="alert">The browser could not load the sample data. Reload this page over HTTP or HTTPS.</p>
-  <main class="wrap">
+  <main class="missing">
+    <p class="platform">HTTP 404</p>
     <h1>Page missing</h1>
-    <p class="lead">This address returned HTTP 404.</p>
-    <div class="controls">
-      <a href="./">Try</a><a href="./trace/">Trace</a><a href="./search/">Search</a><a href="./install/">Install</a><a href="https://github.com/mariyaholic/tachyon/releases">GitHub Releases</a>
-    </div>
+    <a class="primary" href="./#try">Tachyon search</a>
   </main>
 </body>
 </html>

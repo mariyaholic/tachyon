@@ -11,56 +11,235 @@
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <link rel="icon" href="./assets/images/tachyon-mark.svg" type="image/svg+xml">
+  <link rel="preload" as="font" type="font/woff2" crossorigin href="./assets/fonts/anybody.woff2">
+  <link rel="preload" as="font" type="font/woff2" crossorigin href="./assets/fonts/archivo.woff2">
+  <link rel="preload" as="font" type="font/woff2" crossorigin href="./assets/fonts/cmu-typewriter-text.woff2">
+  <link rel="stylesheet" href="./styles/previews.css">
   <link rel="stylesheet" href="./styles/tokens.css">
   <link rel="stylesheet" href="./styles/site.css">
 
   <script type="module" src="./scripts/site.mjs"></script>
 </head>
-<body data-page="try">
+<body>
   <header class="bar">
     <a class="brand" href="./"><img width="26" height="26" src="./assets/images/tachyon-mark.svg" alt="">Tachyon</a>
     <button id="menu" aria-controls="routes" aria-expanded="false">Menu</button>
     <nav id="routes" aria-label="Main">
-      <a href="./" aria-current="page">Try</a>
-      <a href="./trace/">Trace</a>
-      <a href="./search/">Search</a>
-      <a href="./install/">Install</a>
+      <a href="#try">Try</a>
+      <a href="#trace">Trace</a>
+      <a href="#themes">Themes</a>
+      <a href="#disks">Disks</a>
+      <a href="#install">Install</a>
       <a href="https://mariyaholic.github.io/docs/tachyon/">Manual <span aria-hidden="true">↗</span></a>
     </nav>
     <button id="theme"><svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18z"/></svg><span>Light</span></button>
   </header>
   <p hidden id="error" role="alert">The browser could not load the sample data. Reload this page over HTTP or HTTPS.</p>
-  <main class="home">
-    <div class="stage">
-      <div id="opening">
-        <div class="field" aria-hidden="true">
-          <svg class="velocity" aria-hidden="true" viewBox="0 0 160 640" preserveAspectRatio="none"><path fill="#b5dc3c" d="M154 0h6L17 640H0z"/></svg>
-          <div id="matrix"></div>
-        </div>
-        <div class="intro">
-          <div class="platform"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 15 15" fill="currentColor"><path d="M0 0h7v7H0zM8 0h7v7H8zM0 8h7v7H0zM8 8h7v7H8z"/></svg> Windows file search</div>
-          <h1>Tachyon</h1>
-          <p>Find a file before you finish typing.</p>
-          <button class="primary" id="try" aria-controls="palette" disabled><svg class="lens" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg> Try a search</button>
-          <div class="shortcut">Desktop shortcut <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd></div>
+  <main>
+    <section id="try" aria-labelledby="title">
+      <div class="scene" aria-hidden="true">
+        <svg viewBox="0 0 1440 740" preserveAspectRatio="xMidYMid slice" fill="none">
+          <defs>
+            <pattern id="ruler" width="90" height="48" patternUnits="userSpaceOnUse">
+              <path stroke="currentColor" d="M1 0v32M10 0v9m9-9v9m9-9v9m9-9v9m9-9v19m9-19v9m9-9v9m9-9v9m9-9v9"/>
+            </pattern>
+            <pattern id="slots" width="29" height="48" patternUnits="userSpaceOnUse">
+              <path fill="currentColor" d="M12 0H29L17 48H0Z"/>
+            </pattern>
+            <linearGradient id="beam"><stop stop-color="currentColor" stop-opacity="0"/><stop offset=".57" stop-color="currentColor"/><stop offset="1" stop-color="currentColor" stop-opacity=".12"/></linearGradient>
+            <g id="guide">
+              <path d="M0 0H1850M0 47H1850" stroke="currentColor"/>
+              <path fill="url(#ruler)" d="M0 0H1850V48H0Z"/>
+              <path fill="url(#beam)" d="M0 -17H1850V-5H0Z"/>
+              <path fill="url(#slots)" d="M550 -48H940V-23H550Z"/>
+              <path class="pulse" stroke="currentColor" stroke-width="3" stroke-dasharray="62 480" d="M0 -21H1850"/>
+            </g>
+          </defs>
+          <g transform="translate(240 910) rotate(-53)">
+            <path fill="url(#beam)" opacity=".12" d="M0 -30H1850V610H0Z"/>
+            <use href="#guide"/>
+            <use href="#guide" y="575"/>
+            <path stroke="currentColor" opacity=".65" d="M0 -76H1800M0 60H1800M0 515H1800M0 640H1800"/>
+            <path stroke="url(#beam)" stroke-width="32" d="M0 87H1800M0 537H1800"/>
+            <path stroke="currentColor" stroke-dasharray="3 13" stroke-width="7" d="M0 120H1800M0 490H1800"/>
+            <path stroke="currentColor" opacity=".36" stroke-width="2" d="M0 162H1800M0 302H1800M0 442H1800"/>
+            <path fill="url(#slots)" opacity=".28" d="M0 192H1800V219H0ZM0 384H1800V411H0Z"/>
+            <path class="pulse" stroke="currentColor" stroke-width="6" stroke-dasharray="96 510 16 30" d="M0 150H1850M0 329H1850M0 470H1850"/>
+            <path stroke="var(--secondary)" stroke-width="4" d="M0 -56H1800M0 660H1800"/>
+          </g>
+        </svg>
+      </div>
+      <div class="intro">
+        <div class="platform"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 15 15" fill="currentColor"><path d="M0 0h7v7H0zM8 0h7v7H8zM0 8h7v7H0zM8 8h7v7H8z"/></svg> Windows file search <span>/</span> x64</div>
+        <h1 id="title">Tachyon</h1>
+        <p>Find a file before you finish typing.</p>
+        <div class="actions">
+          <a href="#install" class="primary"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 1v12m-5-5 5 5 5-5M2 13v5h16v-5"/></svg>Download v1.2.2</a>
+          <button id="shortcut" aria-label="Open sample search with Ctrl Alt Space" aria-keyshortcuts="Control+Alt+Space"><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd></button>
         </div>
       </div>
-      <section class="palette" id="palette" aria-label="Sample index" hidden>
-        <div class="edge"></div>
-        <div class="panel-top">
-          <strong>Sample index</strong>
-          <button id="focus">Focus view</button><button id="hide">Hide</button>
+      <div class="journal">
+        <div class="line"><strong>Sample journal stream</strong><button id="stream" aria-label="Pause sample journal stream">Ⅱ Pause</button></div>
+        <div class="lane">
+          <div class="events"><span><b>CREATE</b>notes.md</span><span><b>RENAME</b>score-v2.mscz</span><span><b>DATA_EXTEND</b>report.pdf</span><span><b>DELETE</b>temp.tmp</span></div>
         </div>
-        <div class="query"><svg class="lens" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="q" type="text" aria-label="Search sample files" role="combobox" aria-controls="results" aria-expanded="true" autocomplete="off" spellcheck="false" placeholder="Try score or ext:pdf"></div>
-        <div id="results" role="listbox" aria-label="Files"></div>
-        <output id="details" hidden></output>
-        <div class="status"><span id="count" role="status"></span><span>↑ ↓ Select &nbsp; Enter Details &nbsp; Esc Back</span></div>
-      </section>
+      </div>
+      <div class="mount">
+        <button id="opening" hidden>Open sample search</button>
+        <section id="palette" class="housing" aria-label="Sample file search">
+          <div class="edge"></div>
+          <div class="line panel-top">
+            <strong><i class="led" id="gate"></i>FTS5 trigram</strong>
+            <div class="rocker"><button id="focus" aria-pressed="false">Focus view</button><button id="hide" aria-label="Hide palette">Hide</button></div>
+          </div>
+          <div class="well">
+            <div class="query">
+              <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+              <input id="q" value="score" aria-label="Search sample files" role="combobox" aria-controls="results" aria-expanded="true" autocomplete="off" spellcheck="false" placeholder="Try score or ext:pdf">
+              <span id="count" role="status"></span>
+            </div>
+            <div id="results" role="listbox" aria-label="Files"></div>
+            <output id="details" hidden></output>
+            <div class="line status"><span id="sample"></span><span>↑ ↓ Select &nbsp; Enter Details &nbsp; Esc Hide</span></div>
+          </div>
+          <div class="line base"><span>NTFS</span><i class="vents"></i>Browser demo · No disk access</div>
+        </section>
+      </div>
+    </section>
+
+    <section id="trace" aria-labelledby="trace-name">
+      <div class="chapter"><span>01 / 04</span><h2 id="trace-name">Search trace</h2></div>
+      <div class="housing deck" data-reveal>
+        <div class="readout">
+          <div class="console">
+            <div class="line"><strong id="position"></strong><span id="summary" role="status"></span></div>
+            <div id="typed"></div>
+            <div class="line">Typing interval <output id="interval"></output></div>
+            <div class="line">Browser filter <output id="response"></output></div>
+          </div>
+          <div id="matches"></div>
+        </div>
+        <div class="scope">
+          <svg id="timeline" viewBox="0 0 1200 280" preserveAspectRatio="none" role="img" aria-label="Literal matches at each query step"></svg>
+          <input type="range" min="1" max="6" step="1" value="1" id="scrub" aria-label="Trace step">
+        </div>
+        <div class="transport">
+          <button id="play"><span aria-hidden="true">▶</span>Play</button>
+          <button id="pause"><span aria-hidden="true">Ⅱ</span>Pause</button>
+          <button id="step"><span aria-hidden="true">▶│</span>Step</button>
+          <button id="reset"><span aria-hidden="true">↺</span>Reset</button>
+          <i class="vents"></i>
+        </div>
+      </div>
+      <p class="plaque">Prototype demonstration trace · 54 sample entries · Scripted typing intervals. Live Windows release capture pending.</p>
+    </section>
+
+    <section id="themes" aria-labelledby="themes-name">
+      <div class="chapter"><span>02 / 04</span><h2 id="themes-name">Palette themes</h2></div>
+      <div id="families" class="tray" role="group" aria-label="Theme family" data-reveal>
+        <button value="uika" aria-pressed="false"><img src="./assets/images/uika-plate.svg" width="180" height="96" alt=""><small>TX / 01</small><strong>Uika</strong></button>
+        <button value="tachyon" aria-pressed="true"><img src="./assets/images/tachyon-plate.svg" width="180" height="96" alt=""><small>TX / 02</small><strong>Tachyon</strong></button>
+        <button value="astra" aria-pressed="false"><img src="./assets/images/astra-plate.svg" width="180" height="96" alt=""><small>TX / 03</small><strong>Astra</strong></button>
+        <button value="pine" aria-pressed="false"><img src="./assets/images/pine-plate.svg" width="180" height="96" alt=""><small>TX / 04</small><strong>Pine</strong></button>
+        <button value="midnight" aria-pressed="false"><img src="./assets/images/midnight-plate.svg" width="180" height="96" alt=""><small>TX / 05</small><strong>Midnight</strong></button>
+      </div>
+      <div class="split">
+        <div class="housing preview" data-reveal>
+          <div class="line">
+            <strong id="family">Tachyon</strong>
+            <div class="rocker" role="group" aria-label="Preview face"><button id="dark" aria-pressed="true">Dark</button><button id="light" aria-pressed="false">Light</button></div>
+            <button id="zoom" aria-haspopup="dialog">⤢ 150%</button>
+          </div>
+          <div id="preview" data-family="tachyon" data-face="dark"></div>
+          <p class="plaque">Token preview. Native Windows screenshots pending.</p>
+        </div>
+        <div class="operators" data-reveal>
+          <h3>Smart Search</h3>
+          <p>Five literal hits skip fuzzy search. With fewer hits, Tachyon can add up to eight close matches.</p>
+          <div id="chips">
+            <button><code>score</code><small>5 literal</small></button>
+            <button><code>score ext:pdf</code><small>PDF only</small></button>
+            <button><code>scope</code><small>1 literal + 5 close</small></button>
+            <button><code>vsc</code><small>Acronym</small></button>
+            <button><code>resme</code><small>Typo</small></button>
+            <button><code>downloads resume</code><small>Folder + name</small></button>
+            <button><code>size:&gt;100mb</code><small>Size</small></button>
+            <button><code>kind:dir</code><small>Folders</small></button>
+          </div>
+          <p>Try a query above in the sample palette. Counts assume all three drives are indexed.</p>
+        </div>
+      </div>
+      <dialog id="viewer" aria-labelledby="viewer-name">
+        <div class="line">
+          <strong id="viewer-name"></strong>
+          <div class="rocker"><button id="prev" aria-label="Previous theme">←</button><button id="next" aria-label="Next theme">→</button><button id="close" autofocus>Close</button></div>
+        </div>
+        <div class="viewport"><div id="enlarged"></div></div>
+      </dialog>
+    </section>
+
+    <section id="disks" aria-labelledby="disks-name">
+      <div class="chapter"><span>03 / 04</span><h2 id="disks-name">Disk indexing</h2></div>
+      <div class="split">
+        <div class="housing rack" data-reveal>
+          <div id="drives"></div>
+          <button id="always" class="switch" role="switch" aria-checked="false">Always index new disks</button>
+        </div>
+        <div class="housing terminal" data-reveal>
+          <div class="line"><strong>tachyon.toml</strong><button data-copy="toml">Copy</button></div>
+          <pre id="toml"></pre>
+          <output id="scope"></output>
+        </div>
+      </div>
+      <p class="plaque">Yes indexes a drive. No skips it. Later defers it for this session. Saving Later in Disks records it in the file. Always applies to undecided drives.</p>
+      <h3>Windows integrations</h3>
+      <p>Preview a command here. Run it in Windows to apply the change.</p>
+      <div class="plates" id="integrations" data-reveal>
+        <article><button class="switch" role="switch" aria-checked="false">context-menu</button><p>Search with Tachyon in Explorer.</p><code></code></article>
+        <article><button class="switch" role="switch" aria-checked="false">default-app</button><p>Default Apps for search-ms: and tachyon:</p><code></code></article>
+        <article><button class="switch" role="switch" aria-checked="false">win-search</button><p>Palette shortcuts for Win+S and Win+F.</p><code></code></article>
+      </div>
+    </section>
+
+    <section id="install" aria-labelledby="install-name">
+      <div class="chapter"><span>04 / 04</span><h2 id="install-name">Install v1.2.2</h2></div>
+      <p class="lead">Windows x64 · <a href="https://github.com/mariyaholic/tachyon/releases/tag/v1.2.2">v1.2.2</a> · <time datetime="2026-12-18T16:40:24Z">18 December 2026</time> · MIT</p>
+    <div class="plates" data-reveal>
+      <article><h3>Per-user</h3><p>Run the setup EXE with the default location for your account.</p><code>%LOCALAPPDATA%\Programs\Tachyon</code></article>
+      <article><h3>All-users</h3><p>Run setup for all users to add the optional NTFS change-journal service.</p><code>C:\Program Files\Tachyon</code></article>
+      <article><h3>Portable ZIP</h3><p>Extract the Windows x64 archive to a folder you choose. Launch Tachyon from that folder.</p></article>
     </div>
-    <footer class="home-foot">
-      <span>Browser sample index <span class="dot">/</span> Zero disk access</span>
-      <a href="./trace/">Search trace <span aria-hidden="true">→</span></a>
-      <a href="./install/#downloads">Download v1.2.2 <span aria-hidden="true">↓</span></a>
+      <div id="downloads" data-reveal>
+        <table>
+        <thead><tr><th>GitHub asset</th><th>Size</th><th>SHA-256</th></tr></thead>
+        <tbody>
+          <tr><td><a href="https://github.com/mariyaholic/tachyon/releases/download/v1.2.2/tachyon-1.2.2-windows-x64-setup.exe">tachyon-1.2.2-windows-x64-setup.exe</a></td><td>5,351,859 B</td><td><code>f3a1ee69918300553cc839f3b987ca562bb3bb8394f5b8273c0387ab18d2e42f</code></td></tr>
+          <tr><td><a href="https://github.com/mariyaholic/tachyon/releases/download/v1.2.2/tachyon-1.2.2-windows-x64.zip">tachyon-1.2.2-windows-x64.zip</a></td><td>5,425,081 B</td><td><code>65653dff172c844c62b44d8a115f7f3a4c53eded80a4bdf22094d78a5b22baba</code></td></tr>
+          <tr><td><a href="https://github.com/mariyaholic/tachyon/releases/download/v1.2.2/SHA256SUMS.txt">SHA256SUMS.txt</a></td><td>200 B</td><td><code>Checksum list</code></td></tr>
+        </tbody>
+      </table>
+      <p>Run the PowerShell check from your download folder. A matching file returns <code>True</code>. If it returns <code>False</code>, discard that download.</p>
+      <div class="line"><strong>PowerShell</strong><button data-copy="snippet">Copy PowerShell</button></div>
+      <pre id="snippet" tabindex="0">if (Test-Path -LiteralPath '.\tachyon-1.2.2-windows-x64-setup.exe') {
+  (Get-FileHash -Algorithm SHA256 -LiteralPath '.\tachyon-1.2.2-windows-x64-setup.exe').Hash -eq
+    'f3a1ee69918300553cc839f3b987ca562bb3bb8394f5b8273c0387ab18d2e42f'
+}
+if (Test-Path -LiteralPath '.\tachyon-1.2.2-windows-x64.zip') {
+  (Get-FileHash -Algorithm SHA256 -LiteralPath '.\tachyon-1.2.2-windows-x64.zip').Hash -eq
+    '65653dff172c844c62b44d8a115f7f3a4c53eded80a4bdf22094d78a5b22baba'
+}</pre>
+      </div>
+    </section>
+    <footer>
+      <strong>Manual</strong>
+      <a href="https://mariyaholic.github.io/docs/tachyon/#install">Install</a>
+        <a href="https://mariyaholic.github.io/docs/tachyon/#palette">Palette</a>
+        <a href="https://mariyaholic.github.io/docs/tachyon/#search">Search</a>
+        <a href="https://mariyaholic.github.io/docs/tachyon/#themes">Themes</a>
+        <a href="https://mariyaholic.github.io/docs/tachyon/#integrations">Integrations</a>
+        <a href="https://mariyaholic.github.io/docs/tachyon/#updates">Updates</a>
+        <a href="https://mariyaholic.github.io/docs/tachyon/#build">Build</a>
+      <a href="#try">Back to top ↑</a>
     </footer>
   </main>
 </body>

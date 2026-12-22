@@ -1,59 +1,72 @@
-import {loadFiles} from './index.mjs'
+import {formatSize} from './index.mjs'
 
-export async function start() {
-  const snippet = document.querySelector('#snippet')
-  const copied = document.querySelector('#copied')
-  document.querySelector('#copy').onclick = async () => {
-    try {
-      await navigator.clipboard.writeText(snippet.textContent)
-      copied.textContent = 'Copied'
-    } catch {
-      const selection = window.getSelection()
-      selection.selectAllChildren(snippet)
-      copied.textContent = 'Text selected. Press Ctrl+C to copy.'
-    }
-  }
-
-  const files = (await loadFiles()).filter(file => file.kind === 'file' && !file.hidden)
-  const choices = {C: 'yes'}
-  const always = document.querySelector('#always')
+export function start(files, setFiles) {
+  const $ = id => document.getElementById(id)
+  const choices = {C:'yes', D:'yes', E:'yes'}
+  const always = $('always')
   let auto = false
+
   function render() {
-    always.setAttribute('aria-pressed', auto)
-    for (const button of document.querySelectorAll('#drives button')) {
-      const drive = button.parentNode.dataset.drive
-      button.setAttribute('aria-pressed', choices[drive] === button.value)
-    }
+    always.setAttribute('aria-checked', auto)
     const settings = ['auto_index_new_disks = ' + auto, '', '[disks]']
-    for (const drive of Object.keys(choices).sort()) {
-      settings.push(drive + ' = "' + choices[drive] + '"')
+    for (const bay of $('drives').children) {
+      const drive = bay.dataset.drive, choice = choices[drive]
+      bay.dataset.state = choice
+      for (const button of bay.querySelectorAll('button')) {
+        button.setAttribute('aria-pressed', button.value === choice)
+      }
+      settings.push(drive + ' = "' + choice + '"')
     }
-    document.querySelector('#toml').textContent = settings.join('\n')
-    const count = files.filter(file => (choices[file.path[0]] ?? (auto ? 'yes' : 'no')) === 'yes').length
-    document.querySelector('#scope').textContent = count + ' of ' + files.length + ' visible sample files searchable'
+    $('toml').textContent = settings.join('\n')
+    const included = files.filter(file => choices[file.path[0]] === 'yes')
+    const visible = included.filter(file => !file.hidden && file.kind === 'file').length
+    $('scope').textContent = included.length + ' / ' + files.length + ' sample entries · ' + visible + ' visible files'
+    setFiles(included)
   }
-  for (const drive of ['C', 'D', 'E']) {
-    const row = document.createElement('div')
-    row.className = 'controls'
-    row.dataset.drive = drive
-    row.setAttribute('role', 'group')
-    row.setAttribute('aria-label', 'Drive ' + drive)
-    row.innerHTML = '<strong>' + drive + ':</strong>'
+  for (const [drive, name] of Object.entries({C:'System', D:'Media', E:'Archive'})) {
+    const entries = files.filter(file => file.path[0] === drive)
+    const bytes = entries.reduce((sum, file) => sum + file.bytes, 0)
+    const bay = document.createElement('div')
+    bay.dataset.drive = drive
+    bay.className = 'bay'
+    bay.innerHTML = '<i class="led"></i><div><strong>' + drive + ': ' + name + '</strong><small>'
+      + entries.length + ' entries · ' + formatSize({bytes}) + '</small></div><i class="vents"></i>'
+      + '<div class="rocker" role="group" aria-label="Index ' + drive + ': ' + name + '"></div>'
     for (const choice of ['Yes', 'No', 'Later']) {
       const button = document.createElement('button')
       button.textContent = choice
       button.value = choice.toLowerCase()
-      button.onclick = () => {
-        choices[drive] = button.value
-        render()
-      }
-      row.append(button)
+      button.onclick = () => { choices[drive] = button.value; render() }
+      bay.lastElementChild.append(button)
     }
-    document.querySelector('#drives').append(row)
+    $('drives').append(bay)
   }
-  always.onclick = () => {
-    auto = !auto
-    render()
-  }
+  always.onclick = () => { auto = !auto; render() }
   render()
+
+  for (const button of document.querySelectorAll('#integrations button')) {
+    const command = button.parentNode.querySelector('code')
+    function toggle(on) {
+      button.setAttribute('aria-checked', on)
+      command.textContent = 'tachyon integration ' + button.textContent + (on ? ' enable' : ' disable')
+    }
+    button.onclick = () => toggle(button.getAttribute('aria-checked') !== 'true')
+    toggle(false)
+  }
+
+  for (const button of document.querySelectorAll('[data-copy]')) {
+    const source = $(button.dataset.copy), original = button.textContent
+    let timer
+    button.onclick = async () => {
+      clearTimeout(timer)
+      try {
+        await navigator.clipboard.writeText(source.textContent)
+        button.textContent = 'Copied'
+      } catch {
+        window.getSelection().selectAllChildren(source)
+        button.textContent = 'Press Ctrl+C'
+      }
+      timer = setTimeout(() => { button.textContent = original }, 2200)
+    }
+  }
 }

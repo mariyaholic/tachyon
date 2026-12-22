@@ -4,8 +4,9 @@ export async function loadJSON(relative) {
   return response.json()
 }
 
-function localDay() {
+function localDay(offset = 0) {
   const now = new Date()
+  now.setDate(now.getDate() + offset)
   return new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10)
 }
 
@@ -25,15 +26,15 @@ export async function loadFiles() {
 const fold = value => value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replaceAll('/', '\\')
 
 function bytes(value) {
-  const parts = value?.match(/^(\d+)(b|kb|mb|gb)?$/)
+  const parts = value?.match(/^(\d+(?:\.\d+)?)(b|[kmg]b?)?$/)
   if (!parts) return NaN
-  return Number(parts[1]) * 1024 ** ['b', 'kb', 'mb', 'gb'].indexOf(parts[2] || 'b')
+  return Math.round(Number(parts[1]) * 1024 ** 'bkmg'.indexOf(parts[2]?.[0] || 'b'))
 }
 
 function sizeFilter(spec) {
   const op = spec.match(/^[<>]/)?.[0]
   const [left, right = left] = spec.replace(/^[<>]/, '').split('..')
-  const min = bytes(left), max = bytes(right)
+  const min = left ? bytes(left) : 0, max = right ? bytes(right) : Number.MAX_SAFE_INTEGER
   if (!Number.isFinite(min + max)) return
   return file => file.bytes !== null && (op === '>' ? file.bytes > min
     : op === '<' ? file.bytes < min : file.bytes >= min && file.bytes <= max)
@@ -72,18 +73,25 @@ export function search(files, query) {
   for (const term of fold(query).match(/-?"[^"]*"?|\S+/g) || []) {
     const [key, value] = term.split(':')
     const size = key === 'size' && value && sizeFilter(value)
-    if (term === 'hidden:yes') showHidden = true
+    if (/^hidden:(yes|true|1|no|false|0)$/.test(term)) showHidden = ['yes', 'true', '1'].includes(value)
     else if (term.startsWith('-') && term.length > 1) {
       filters.push((file, name) => !name.includes(term.slice(1).replaceAll('"', '')))
     } else if (term.startsWith('"')) {
       filters.push((file, name) => name.includes(term.replaceAll('"', '')))
     } else if (key === 'ext' && value) {
-      filters.push((file, name) => file.kind === 'file' && value.split(';').includes(name.split('.').pop()))
+      filters.push((file, name) => file.kind === 'file' && value.split(';').map(ext => ext.replace(/^\./, '')).includes(name.split('.').pop()))
     } else if (/^kind:(file|dir)$/.test(term)) filters.push(file => file.kind === value)
     else if (size) filters.push(size)
-    else if (/^dm:(today|\d{4}(-\d\d){0,2})$/.test(term)) {
-      const date = value === 'today' ? localDay() : value
-      filters.push(file => file.modified.startsWith(date))
+    else if (/^dm:(today|yesterday|week|month)$/.test(term)) {
+      const start = localDay({today: 0, yesterday: -1, week: -6, month: -29}[value])
+      const end = value === 'yesterday' ? start : localDay()
+      filters.push(file => file.modified >= start && file.modified <= end)
+    } else if (/^dm:[<>]?\d{4}(-\d\d){0,2}$/.test(term)) {
+      const date = value.replace(/^[<>]/, '')
+      filters.push(file => {
+        const span = file.modified.slice(0, date.length)
+        return value.startsWith('>') ? span > date : value.startsWith('<') ? span < date : span === date
+      })
     } else if (term.includes('\\')) filters.push(file => fold(file.path).includes(term))
     else words.push(term)
   }
@@ -126,6 +134,10 @@ export function fileRow(file, query) {
   const row = document.createElement('div')
   row.className = 'file-row'
   row.innerHTML = '<div><div class="filename"></div><small></small></div><span></span><time></time>'
+  const icon = file.kind === 'dir' ? 'M2 5h8l2 3h10v12H2Z'
+    : /\.(mp3|mid|flac|wav|mscz)$/i.test(file.name) ? 'M9 17V5l11-2v12M9 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0m11-2a3 3 0 1 1-6 0 3 3 0 1 1 6 0M9 9l11-2'
+    : 'M5 2h9l5 5v15H5Z M14 2v6h5M8 12h8m-8 4h6'
+  row.insertAdjacentHTML('afterbegin', '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" fill="none"><path d="' + icon + '"/></svg>')
   const label = row.querySelector('.filename')
   const word = query.replaceAll('"', '').trim().split(/\s/)[0]
   const offset = fold(file.name).indexOf(fold(word))
