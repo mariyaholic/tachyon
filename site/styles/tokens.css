@@ -45,6 +45,10 @@
   --lining: #f08a6c;
   --text: #e6dfd4;
   --muted: #a8998a;
+  --elev-top: rgba(255, 246, 224, 0.09);
+  --elev-bottom: rgba(0, 0, 0, 0.45);
+  --elev-lip: rgba(6, 4, 3, 0.80);
+  --elev-drop: rgba(0, 0, 0, 0.36);
 }
 
 [data-theme="light"] {
@@ -63,4 +67,8 @@
   --lining: #a8321f;
   --text: #3a2a20;
   --muted: #6b5a4c;
+  --elev-top: rgba(255, 255, 255, 0.92);
+  --elev-bottom: rgba(58, 42, 32, 0.14);
+  --elev-lip: rgba(58, 42, 32, 0.22);
+  --elev-drop: rgba(42, 26, 18, 0.12);
 }
