@@ -39,46 +39,48 @@
       <div class="scene" aria-hidden="true">
         <img class="bench-art" src="./assets/images/tachyon-bench.webp" width="1440" height="810" fetchpriority="high" alt="">
       </div>
-      <div class="intro">
-        <div class="platform"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 15 15" fill="currentColor"><path d="M0 0h7v7H0zM8 0h7v7H8zM0 8h7v7H0zM8 8h7v7H8z"/></svg> Windows x64</div>
-        <h1 id="title">Tachyon</h1>
-        <p>Local file search for Windows.</p>
-        <div class="actions">
-          <a href="#install" class="primary"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 1v12m-5-5 5 5 5-5M2 13v5h16v-5"/></svg>Download v1.2.2</a>
-          <a class="src-link" href="https://github.com/mariyaholic/tachyon">Source on GitHub ↗</a>
-          <button id="shortcut" aria-label="Open sample search with Ctrl Alt Space" aria-keyshortcuts="Control+Alt+Space"><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd></button>
-        </div>
-      </div>
-      <div class="mount">
-        <button id="opening" hidden>Open sample search</button>
-        <section id="palette" class="housing" aria-label="Sample file search">
-          <div class="edge"></div>
-          <div class="line panel-top">
-            <strong><i class="led" id="gate"></i>Sample index · 54 Windows files</strong>
-            <div class="rocker"><button id="focus" aria-pressed="false">Focus view</button><button id="hide" aria-label="Hide palette">Hide</button></div>
+      <div class="hero-stage">
+        <div class="intro">
+          <div class="platform"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 15 15" fill="currentColor"><path d="M0 0h7v7H0zM8 0h7v7H8zM0 8h7v7H0zM8 8h7v7H8z"/></svg> Windows x64</div>
+          <h1 id="title">Tachyon</h1>
+          <p>Local file search for Windows.</p>
+          <div class="actions">
+            <a href="#install" class="primary"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 1v12m-5-5 5 5 5-5M2 13v5h16v-5"/></svg>Download v1.2.2</a>
+            <a class="src-link" href="https://github.com/mariyaholic/tachyon">Source on GitHub ↗</a>
+            <button id="shortcut" aria-label="Open sample search with Ctrl Alt Space" aria-keyshortcuts="Control+Alt+Space"><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd></button>
           </div>
-          <div class="well">
-            <div class="query">
-              <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-              <input id="q" value="score" aria-label="Search sample files" role="combobox" aria-controls="results" aria-expanded="true" autocomplete="off" spellcheck="false" placeholder="Try score or ext:pdf">
-              <span id="count" role="status"></span>
+          <div class="quick-try" aria-label="Example searches">
+            <span>Try:</span>
+            <div id="chips">
+              <button><code>score</code><small>exact</small></button>
+              <button><code>score ext:pdf</code><small>PDF only</small></button>
+              <button><code>vsc</code><small>acronym</small></button>
+              <button><code>resme</code><small>typo</small></button>
+              <button><code>size:&gt;100mb</code><small>size</small></button>
+              <button><code>kind:dir</code><small>folders</small></button>
             </div>
-            <div id="results" role="listbox" aria-label="Files"></div>
-            <output id="details" hidden></output>
-            <div class="line status"><span id="sample"></span><span>↑ ↓ Select &nbsp; Enter Details &nbsp; Esc Hide</span></div>
           </div>
-          <div class="line base"><span>NTFS</span><i class="vents"></i>Browser demo · No disk access</div>
-        </section>
-        <div class="quick-try" aria-label="Example searches">
-          <span>Try:</span>
-          <div id="chips">
-            <button><code>score</code><small>exact</small></button>
-            <button><code>score ext:pdf</code><small>PDF only</small></button>
-            <button><code>vsc</code><small>acronym</small></button>
-            <button><code>resme</code><small>typo</small></button>
-            <button><code>size:&gt;100mb</code><small>size</small></button>
-            <button><code>kind:dir</code><small>folders</small></button>
-          </div>
+        </div>
+        <div class="mount">
+          <button id="opening" hidden>Open sample search</button>
+          <section id="palette" class="housing" aria-label="Sample file search">
+            <div class="edge"></div>
+            <div class="line panel-top">
+              <strong><i class="led" id="gate"></i>Sample index · 54 Windows files</strong>
+              <div class="rocker"><button id="focus" aria-pressed="false">Focus view</button><button id="hide" aria-label="Hide palette">Hide</button></div>
+            </div>
+            <div class="well">
+              <div class="query">
+                <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+                <input id="q" value="score" aria-label="Search sample files" role="combobox" aria-controls="results" aria-expanded="true" autocomplete="off" spellcheck="false" placeholder="Try score or ext:pdf">
+                <span id="count" role="status"></span>
+              </div>
+              <div id="results" role="listbox" aria-label="Files"></div>
+              <output id="details" hidden></output>
+              <div class="line status"><span id="sample"></span><span>↑ ↓ Select &nbsp; Enter Details &nbsp; Esc Hide</span></div>
+            </div>
+            <div class="line base"><span>NTFS</span><i class="vents"></i>Browser demo · No disk access</div>
+          </section>
         </div>
       </div>
     </section>
@@ -92,28 +94,26 @@
         <button value="pine" aria-pressed="false"><span class="thumb"><img src="./assets/images/pine-plate.svg" width="180" height="96" alt=""></span><small>TX / 04</small><strong>Pine</strong></button>
         <button value="midnight" aria-pressed="false"><span class="thumb"><img src="./assets/images/midnight-plate.svg" width="180" height="96" alt=""></span><small>TX / 05</small><strong>Midnight</strong></button>
       </div>
-      <div class="split">
-        <div class="housing preview" data-reveal>
-          <div class="line">
-            <strong id="family">Tachyon</strong>
-            <div class="rocker" role="group" aria-label="Preview face"><button id="dark" aria-pressed="true">Dark</button><button id="light" aria-pressed="false">Light</button></div>
-            <button id="zoom" aria-haspopup="dialog">⤢ 150%</button>
-          </div>
-          <div id="preview" data-family="tachyon" data-face="dark"></div>
+      <div class="housing preview" data-reveal>
+        <div class="line">
+          <strong id="family">Tachyon</strong>
+          <button id="zoom" aria-haspopup="dialog">⤢ 150%</button>
         </div>
-        <div class="operators" data-reveal>
-          <h3>How Smart Search works</h3>
-          <ul class="rules-list">
-            <li><strong>Exact match first</strong><span>Substrings and folder paths match immediately from the local index.</span></li>
-            <li><strong>Typo and acronym fallback</strong><span>When fewer than five exact hits exist, Tachyon adds up to eight close matches.</span></li>
-            <li><strong>Built-in filters</strong><span>Narrow results inline with <code>ext:</code>, <code>size:</code>, <code>kind:</code>, and <code>dm:</code>.</span></li>
-          </ul>
-          <p class="plaque" id="family-note">Tachyon default dark espresso surface with high-contrast chartreuse selection.</p>
+        <div class="preview-pair">
+          <div class="preview-col">
+            <span class="face-tag">Dark</span>
+            <div id="preview" data-family="tachyon" data-face="dark"></div>
+          </div>
+          <div class="preview-col">
+            <span class="face-tag">Light</span>
+            <div id="preview-light" data-family="tachyon" data-face="light"></div>
+          </div>
         </div>
       </div>
       <dialog id="viewer" aria-labelledby="viewer-name">
         <div class="line">
           <strong id="viewer-name"></strong>
+          <div class="rocker" role="group" aria-label="Preview face"><button id="dark" aria-pressed="true">Dark</button><button id="light" aria-pressed="false">Light</button></div>
           <div class="rocker"><button id="prev" aria-label="Previous theme">←</button><button id="next" aria-label="Next theme">→</button><button id="close" autofocus>Close</button></div>
         </div>
         <div class="viewport"><div id="enlarged"></div></div>
@@ -131,7 +131,6 @@
         </div>
         <div class="housing integrations-box" data-reveal>
           <h3>Windows integration</h3>
-          <p class="sub">Toggle any option to preview the CLI command below.</p>
           <div class="plates-stack" id="integrations">
             <article><button class="switch" role="switch" aria-checked="false">context-menu</button><p>Search inside any folder from File Explorer.</p><code hidden></code></article>
             <article><button class="switch" role="switch" aria-checked="false">default-app</button><p>Handle Windows <code>search-ms:</code> and <code>tachyon:</code> links.</p><code hidden></code></article>
@@ -139,7 +138,6 @@
           </div>
         </div>
       </div>
-      <p class="plaque">Changes apply immediately to the sample search box above.</p>
       <details class="config-details">
         <summary>View tachyon.toml &amp; CLI commands</summary>
         <div class="config-body">

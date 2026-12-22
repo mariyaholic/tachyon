@@ -4,16 +4,17 @@ export function start(files, open) {
   const $ = id => document.getElementById(id)
   const buttons = [...$('families').children]
   const viewer = $('viewer')
+  const previewDark = $('preview')
+  const previewLight = $('preview-light')
   const reduced = matchMedia('(prefers-reduced-motion: reduce)')
   let current = 1, face = 'dark', initialized = false
   const {literal} = search(files, 'score')
 
-  const notes = {
-    uika: 'Deep plum ground with warm gold rules and muted violet accents.',
-    tachyon: 'Espresso-anodized dark surface with crisp chartreuse selection.',
-    astra: 'Cool slate-navy ground with soft sky-blue focus highlights.',
-    pine: 'Deep forest ground with antique brass and teal accents.',
-    midnight: 'Neutral graphite dark palette with soft violet accents.'
+  function fill(frame, familyId, targetFace) {
+    frame.dataset.family = familyId
+    frame.dataset.face = targetFace
+    frame.innerHTML = '<header class="line">score <small>5 literal</small></header>'
+    frame.append(...literal.map(file => fileRow(file, 'score')))
   }
 
   function render() {
@@ -22,20 +23,18 @@ export function start(files, open) {
     buttons.forEach(button => button.setAttribute('aria-pressed', button === selected))
     for (const side of ['dark', 'light']) $(side).setAttribute('aria-pressed', side === face)
     $('family').textContent = family
-    const note = $('family-note')
-    if (note) note.textContent = notes[selected.value] ?? ''
     $('viewer-name').textContent = family + ' / ' + face + ' · 150%'
-    for (const frame of [$('preview'), $('enlarged')]) {
-      frame.dataset.family = selected.value
-      frame.dataset.face = face
-      frame.innerHTML = '<header class="line">score <small>5 literal</small></header>'
-      frame.append(...literal.map(file => fileRow(file, 'score')))
-    }
+
+    fill(previewDark, selected.value, 'dark')
+    fill(previewLight, selected.value, 'light')
+    fill($('enlarged'), selected.value, face)
+
     if (initialized && !reduced.matches) {
-      const p = $('preview')
-      p.classList.remove('swapping')
-      void p.offsetWidth
-      p.classList.add('swapping')
+      for (const p of [previewDark, previewLight]) {
+        p.classList.remove('swapping')
+        void p.offsetWidth
+        p.classList.add('swapping')
+      }
     }
     initialized = true
   }
@@ -47,7 +46,9 @@ export function start(files, open) {
     button.onclick = () => { current = index; render() }
   })
   for (const side of ['dark', 'light']) $(side).onclick = () => { face = side; render() }
-  $('preview').onclick = $('zoom').onclick = () => viewer.showModal()
+  previewDark.onclick = () => { face = 'dark'; render(); viewer.showModal() }
+  previewLight.onclick = () => { face = 'light'; render(); viewer.showModal() }
+  $('zoom').onclick = () => viewer.showModal()
   $('prev').onclick = () => step(-1)
   $('next').onclick = () => step(1)
   $('close').onclick = () => viewer.close()

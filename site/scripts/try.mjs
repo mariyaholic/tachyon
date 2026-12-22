@@ -122,7 +122,7 @@ export function start(files) {
   function toggleFocus() {
     const entering = !prior
     if (entering) prior = {x: scrollX, y: scrollY, element: document.activeElement}
-    for (const el of document.querySelectorAll('.bar, main > :not(#try), #try > :not(.mount)')) el.inert = entering
+    for (const el of document.querySelectorAll('.bar, main > :not(#try), .hero-stage > :not(.mount)')) el.inert = entering
     document.body.classList.toggle('quiet', entering)
     focus.setAttribute('aria-pressed', entering)
     focus.textContent = entering ? 'Exit focus' : 'Focus view'
