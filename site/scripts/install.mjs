@@ -44,11 +44,21 @@ export function start(files, setFiles) {
   always.onclick = () => { auto = !auto; render() }
   render()
 
+  const cmdList = $('integration-cmds')
+  const cmdMap = {}
+  function syncCmds() {
+    if (cmdList) cmdList.replaceChildren(...Object.values(cmdMap).map(text => {
+      const code = document.createElement('code')
+      code.textContent = text
+      return code
+    }))
+  }
   for (const button of document.querySelectorAll('#integrations button')) {
-    const command = button.parentNode.querySelector('code')
+    const name = button.textContent
     function toggle(on) {
       button.setAttribute('aria-checked', on)
-      command.textContent = 'tachyon integration ' + button.textContent + (on ? ' enable' : ' disable')
+      cmdMap[name] = 'tachyon integration ' + name + (on ? ' enable' : ' disable')
+      syncCmds()
     }
     button.onclick = () => toggle(button.getAttribute('aria-checked') !== 'true')
     toggle(false)

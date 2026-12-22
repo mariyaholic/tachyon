@@ -7,12 +7,22 @@ export function start(files, open) {
   let current = 1, face = 'dark'
   const {literal} = search(files, 'score')
 
+  const notes = {
+    uika: 'Deep plum ground with warm gold rules and muted violet accents.',
+    tachyon: 'Espresso-anodized dark surface with crisp chartreuse selection.',
+    astra: 'Cool slate-navy ground with soft sky-blue focus highlights.',
+    pine: 'Deep forest ground with antique brass and teal accents.',
+    midnight: 'Neutral graphite dark palette with soft violet accents.'
+  }
+
   function render() {
     const selected = buttons[current]
     const family = selected.querySelector('strong').textContent
     buttons.forEach(button => button.setAttribute('aria-pressed', button === selected))
     for (const side of ['dark', 'light']) $(side).setAttribute('aria-pressed', side === face)
     $('family').textContent = family
+    const note = $('family-note')
+    if (note) note.textContent = notes[selected.value] ?? ''
     $('viewer-name').textContent = family + ' / ' + face + ' · 150%'
     for (const frame of [$('preview'), $('enlarged')]) {
       frame.dataset.family = selected.value
