@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Windows file search | Tachyon</title>
+  <title>Tachyon | Local file search for Windows</title>
   <meta name="description" content="Try Tachyon with a sample index of Windows files. Search names, paths, extensions, sizes and dates.">
-  <meta property="og:title" content="Windows file search | Tachyon">
+  <meta property="og:title" content="Tachyon | Local file search for Windows">
   <meta property="og:description" content="Try Tachyon with a sample index of Windows files. Search names, paths, extensions, sizes and dates.">
   <meta property="og:image" content="./assets/images/og-tachyon.svg">
   <meta property="og:image:width" content="1200">
@@ -29,7 +29,7 @@
       <a href="#trace">Trace</a>
       <a href="#themes">Themes</a>
       <a href="#disks">Disks</a>
-      <a href="#install">Install</a>
+      <a href="#install">Download</a>
       <a href="https://mariyaholic.github.io/docs/tachyon/">Manual <span aria-hidden="true">↗</span></a>
     </nav>
     <button id="theme"><svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18z"/></svg><span>Light</span></button>
@@ -38,6 +38,7 @@
   <main>
     <section id="try" aria-labelledby="title">
       <div class="scene" aria-hidden="true">
+        <img class="bench-art" src="./assets/images/tachyon-bench.webp" width="1440" height="810" fetchpriority="high" alt="">
         <svg viewBox="0 0 1440 740" preserveAspectRatio="xMidYMid slice" fill="none">
           <defs>
             <pattern id="ruler" width="90" height="48" patternUnits="userSpaceOnUse">
@@ -70,16 +71,16 @@
         </svg>
       </div>
       <div class="intro">
-        <div class="platform"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 15 15" fill="currentColor"><path d="M0 0h7v7H0zM8 0h7v7H8zM0 8h7v7H0zM8 8h7v7H8z"/></svg> Windows file search <span>/</span> x64</div>
+        <div class="platform"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 15 15" fill="currentColor"><path d="M0 0h7v7H0zM8 0h7v7H8zM0 8h7v7H0zM8 8h7v7H8z"/></svg> Windows x64</div>
         <h1 id="title">Tachyon</h1>
-        <p>Find a file before you finish typing.</p>
+        <p>Local file search for Windows.</p>
         <div class="actions">
           <a href="#install" class="primary"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 1v12m-5-5 5 5 5-5M2 13v5h16v-5"/></svg>Download v1.2.2</a>
           <button id="shortcut" aria-label="Open sample search with Ctrl Alt Space" aria-keyshortcuts="Control+Alt+Space"><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd></button>
         </div>
       </div>
       <div class="journal">
-        <div class="line"><strong>Sample journal stream</strong><button id="stream" aria-label="Pause sample journal stream">Ⅱ Pause</button></div>
+        <div class="line"><strong>NTFS journal sample</strong><button id="stream" aria-label="Pause sample journal stream">Ⅱ Pause</button></div>
         <div class="lane">
           <div class="events"><span><b>CREATE</b>notes.md</span><span><b>RENAME</b>score-v2.mscz</span><span><b>DATA_EXTEND</b>report.pdf</span><span><b>DELETE</b>temp.tmp</span></div>
         </div>
@@ -108,7 +109,7 @@
     </section>
 
     <section id="trace" aria-labelledby="trace-name">
-      <div class="chapter"><span>01 / 04</span><h2 id="trace-name">Search trace</h2></div>
+      <div class="chapter"><span>01 / 04</span><h2 id="trace-name">Trace</h2></div>
       <div class="housing deck" data-reveal>
         <div class="readout">
           <div class="console">
@@ -131,11 +132,11 @@
           <i class="vents"></i>
         </div>
       </div>
-      <p class="plaque">Prototype demonstration trace · 54 sample entries · Scripted typing intervals. Live Windows release capture pending.</p>
+      <p class="plaque">Sample trace (54 files, scripted intervals). Live Windows capture pending.</p>
     </section>
 
     <section id="themes" aria-labelledby="themes-name">
-      <div class="chapter"><span>02 / 04</span><h2 id="themes-name">Palette themes</h2></div>
+      <div class="chapter"><span>02 / 04</span><h2 id="themes-name">Themes</h2></div>
       <div id="families" class="tray" role="group" aria-label="Theme family" data-reveal>
         <button value="uika" aria-pressed="false"><img src="./assets/images/uika-plate.svg" width="180" height="96" alt=""><small>TX / 01</small><strong>Uika</strong></button>
         <button value="tachyon" aria-pressed="true"><img src="./assets/images/tachyon-plate.svg" width="180" height="96" alt=""><small>TX / 02</small><strong>Tachyon</strong></button>
@@ -154,8 +155,8 @@
           <p class="plaque">Token preview. Native Windows screenshots pending.</p>
         </div>
         <div class="operators" data-reveal>
-          <h3>Smart Search</h3>
-          <p>Five literal hits skip fuzzy search. With fewer hits, Tachyon can add up to eight close matches.</p>
+          <h3>Search operators</h3>
+          <p>Under five exact hits, Tachyon adds up to eight close matches.</p>
           <div id="chips">
             <button><code>score</code><small>5 literal</small></button>
             <button><code>score ext:pdf</code><small>PDF only</small></button>
@@ -166,7 +167,7 @@
             <button><code>size:&gt;100mb</code><small>Size</small></button>
             <button><code>kind:dir</code><small>Folders</small></button>
           </div>
-          <p>Try a query above in the sample palette. Counts assume all three drives are indexed.</p>
+          <p>Click an operator to run it in the search box above.</p>
         </div>
       </div>
       <dialog id="viewer" aria-labelledby="viewer-name">
@@ -179,7 +180,7 @@
     </section>
 
     <section id="disks" aria-labelledby="disks-name">
-      <div class="chapter"><span>03 / 04</span><h2 id="disks-name">Disk indexing</h2></div>
+      <div class="chapter"><span>03 / 04</span><h2 id="disks-name">Disks</h2></div>
       <div class="split">
         <div class="housing rack" data-reveal>
           <div id="drives"></div>
@@ -191,9 +192,9 @@
           <output id="scope"></output>
         </div>
       </div>
-      <p class="plaque">Yes indexes a drive. No skips it. Later defers it for this session. Saving Later in Disks records it in the file. Always applies to undecided drives.</p>
-      <h3>Windows integrations</h3>
-      <p>Preview a command here. Run it in Windows to apply the change.</p>
+      <p class="plaque">Pick Yes, No, or Later per drive. Always applies to undecided drives.</p>
+      <h3>Windows integration</h3>
+      <p>Toggle a switch to preview the CLI command.</p>
       <div class="plates" id="integrations" data-reveal>
         <article><button class="switch" role="switch" aria-checked="false">context-menu</button><p>Search with Tachyon in Explorer.</p><code></code></article>
         <article><button class="switch" role="switch" aria-checked="false">default-app</button><p>Default Apps for search-ms: and tachyon:</p><code></code></article>
@@ -202,12 +203,12 @@
     </section>
 
     <section id="install" aria-labelledby="install-name">
-      <div class="chapter"><span>04 / 04</span><h2 id="install-name">Install v1.2.2</h2></div>
-      <p class="lead">Windows x64 · <a href="https://github.com/mariyaholic/tachyon/releases/tag/v1.2.2">v1.2.2</a> · <time datetime="2026-12-18T16:40:24Z">18 December 2026</time> · MIT</p>
+      <div class="chapter"><span>04 / 04</span><h2 id="install-name">Download</h2></div>
+      <p class="lead">Windows x64 · <a href="https://github.com/mariyaholic/tachyon/releases/tag/v1.2.2">v1.2.2</a> · <time datetime="2026-12-18T16:40:24Z">18 Dec 2026</time> · MIT</p>
     <div class="plates" data-reveal>
-      <article><h3>Per-user</h3><p>Run the setup EXE with the default location for your account.</p><code>%LOCALAPPDATA%\Programs\Tachyon</code></article>
-      <article><h3>All-users</h3><p>Run setup for all users to add the optional NTFS change-journal service.</p><code>C:\Program Files\Tachyon</code></article>
-      <article><h3>Portable ZIP</h3><p>Extract the Windows x64 archive to a folder you choose. Launch Tachyon from that folder.</p></article>
+      <article><h3>Per-user</h3><p>Default setup for the current Windows account.</p><code>%LOCALAPPDATA%\Programs\Tachyon</code></article>
+      <article><h3>All-users</h3><p>Installs the optional NTFS journal service.</p><code>C:\Program Files\Tachyon</code></article>
+      <article><h3>Portable ZIP</h3><p>Extract to any folder and run directly.</p></article>
     </div>
       <div id="downloads" data-reveal>
         <table>
@@ -218,7 +219,7 @@
           <tr><td><a href="https://github.com/mariyaholic/tachyon/releases/download/v1.2.2/SHA256SUMS.txt">SHA256SUMS.txt</a></td><td>200 B</td><td><code>Checksum list</code></td></tr>
         </tbody>
       </table>
-      <p>Run the PowerShell check from your download folder. A matching file returns <code>True</code>. If it returns <code>False</code>, discard that download.</p>
+      <p>Run in PowerShell from your downloads folder. Expect <code>True</code>.</p>
       <div class="line"><strong>PowerShell</strong><button data-copy="snippet">Copy PowerShell</button></div>
       <pre id="snippet" tabindex="0">if (Test-Path -LiteralPath '.\tachyon-1.2.2-windows-x64-setup.exe') {
   (Get-FileHash -Algorithm SHA256 -LiteralPath '.\tachyon-1.2.2-windows-x64-setup.exe').Hash -eq

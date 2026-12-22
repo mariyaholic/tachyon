@@ -212,17 +212,34 @@ main > section > * { width:var(--width); margin-inline:auto }
   margin:0;
   z-index:-1;
   color:var(--accent);
-  opacity:.32;
   pointer-events:none;
+  overflow:hidden;
 }
-.scene svg { width:100%; height:100%; object-fit:cover }
+.scene img.bench-art {
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  object-fit:cover;
+  opacity:.82;
+}
+.scene::after {
+  content:"";
+  position:absolute;
+  inset:0;
+  background:radial-gradient(ellipse at 32% 28%,rgba(17,12,10,.34),rgba(17,12,10,.78) 72%),linear-gradient(180deg,rgba(17,12,10,.45),rgba(17,12,10,.15) 45%,rgba(17,12,10,.88) 100%);
+}
+.scene svg { position:relative; z-index:1; width:100%; height:100%; object-fit:cover; opacity:.34; mix-blend-mode:screen }
+[data-theme="light"] .scene img.bench-art { opacity:.18 }
+[data-theme="light"] .scene::after { background:linear-gradient(180deg,rgba(246,243,236,.72),rgba(246,243,236,.88)) }
+[data-theme="light"] .scene svg { mix-blend-mode:multiply; opacity:.22 }
 .pulse { animation:railPulse 9s linear infinite }
 @keyframes railPulse { from { stroke-dashoffset:0 } to { stroke-dashoffset:-542 } }
 
 .intro { display:grid; gap:14px; justify-items:start; max-width:740px; margin-bottom:22px }
 .platform { display:inline-flex; align-items:center; gap:8px; font-size:13px; color:var(--accent-bright) }
 .platform span { color:var(--muted) }
-.intro h1 { font-size:clamp(48px,7.2vw,88px); font-stretch:118%; text-transform:uppercase }
+.intro h1 { font-size:clamp(42px,5.6vw,70px); font-stretch:108%; text-transform:uppercase }
 .intro p { font-size:clamp(18px,1.7vw,22px); color:var(--text) }
 .actions { display:flex; align-items:center; flex-wrap:wrap; gap:14px; margin-top:4px }
 .primary {
@@ -485,7 +502,8 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
   background:var(--panel-2);
 }
 .bay .led { margin:0 }
-.bay[data-state="yes"] .led { background:var(--accent); box-shadow:0 0 8px var(--accent) }
+.bay[data-state="yes"] .led { background:var(--accent); box-shadow:0 0 8px var(--accent); animation:bayPulse 2.8s ease-in-out infinite }
+@keyframes bayPulse { 0%,100% { opacity:.75; box-shadow:0 0 6px var(--accent) } 50% { opacity:1; box-shadow:0 0 12px var(--accent-bright) } }
 .bay[data-state="no"] .led { background:var(--secondary); box-shadow:0 0 8px var(--secondary) }
 .bay[data-state="later"] .led { background:var(--muted); box-shadow:none }
 .bay strong { display:block; font-size:14.5px; color:var(--bright) }
