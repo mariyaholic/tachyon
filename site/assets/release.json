@@ -1,0 +1,27 @@
+{
+  "tag": "v1.2.2",
+  "publishedAt": "2026-12-18T16:40:24Z",
+  "license": "MIT",
+  "releaseUrl": "https://github.com/mariyaholic/tachyon/releases/tag/v1.2.2",
+  "releasesUrl": "https://github.com/mariyaholic/tachyon/releases",
+  "manualUrl": "https://mariyaholic.github.io/docs/tachyon/",
+  "assets": [
+    {
+      "name": "tachyon-1.2.2-windows-x64-setup.exe",
+      "bytes": 5351859,
+      "sha256": "f3a1ee69918300553cc839f3b987ca562bb3bb8394f5b8273c0387ab18d2e42f",
+      "url": "https://github.com/mariyaholic/tachyon/releases/download/v1.2.2/tachyon-1.2.2-windows-x64-setup.exe"
+    },
+    {
+      "name": "tachyon-1.2.2-windows-x64.zip",
+      "bytes": 5425081,
+      "sha256": "65653dff172c844c62b44d8a115f7f3a4c53eded80a4bdf22094d78a5b22baba",
+      "url": "https://github.com/mariyaholic/tachyon/releases/download/v1.2.2/tachyon-1.2.2-windows-x64.zip"
+    },
+    {
+      "name": "SHA256SUMS.txt",
+      "bytes": 200,
+      "url": "https://github.com/mariyaholic/tachyon/releases/download/v1.2.2/SHA256SUMS.txt"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="96" viewBox="0 0 180 96">
+  <path fill="#110c0a" d="M0 0h180v96H0z"/>
+  <path fill="#3b2b22" d="M0 33h180v29H0zM0 68h180v12H0z"/>
+  <g stroke="#5a4232" fill="none"><path d="M0 0l-67 96"/><path d="M16 0l-67 96"/><path d="M32 0l-67 96"/><path d="M48 0l-67 96"/><path d="M64 0l-67 96"/><path d="M80 0l-67 96"/><path d="M96 0l-67 96"/><path d="M112 0l-67 96"/><path d="M128 0l-67 96"/><path d="M144 0l-67 96"/><path d="M160 0l-67 96"/><path d="M176 0l-67 96"/><path d="M192 0l-67 96"/><path d="M208 0l-67 96"/><path d="M224 0l-67 96"/><path d="M240 0l-67 96"/></g>
+  <path stroke="#ec7d88" stroke-width="3" d="M0 71h180M25 96 92 0m32 96 67-96"/>
+  <path fill="#b5dc3c" d="M101 0h47L81 96H34zM153 0h6L92 96h-6zM85 0h6L24 96h-6z"/>
+  <path fill="#d3f07a" d="M0 43h117L0 52zm180 4v7H67z"/>
+  <path fill="#f08a6c" d="M126 79h3l-6 10h-3zM132 79h3l-6 10h-3zM138 79h3l-6 10h-3zM144 79h3l-6 10h-3zM150 79h3l-6 10h-3zM156 79h3l-6 10h-3zM162 79h3l-6 10h-3zM168 79h3l-6 10h-3zM174 79h3l-6 10h-3z"/>
+</svg>

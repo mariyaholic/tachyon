@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script>
+    // Pages serves this document at the missing URL, including nested paths.
+    const parts = location.pathname.split('/')
+    const project = parts.indexOf('tachyon')
+    if (project > 0 && project < parts.length - 2) {
+      const base = document.createElement('base')
+      base.href = '../'.repeat(parts.length - project - 2)
+      document.head.append(base)
+    }
+  </script>
+  <title>Page missing | Tachyon</title>
+  <meta name="description" content="Tachyon links and GitHub releases.">
+  <meta property="og:title" content="Page missing | Tachyon">
+  <meta property="og:description" content="Tachyon links and GitHub releases.">
+  <meta property="og:image" content="./assets/images/og-tachyon.svg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <link rel="icon" href="./assets/images/tachyon-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles/tokens.css">
+  <link rel="stylesheet" href="./styles/site.css">
+
+  <script type="module" src="./scripts/site.mjs"></script>
+</head>
+<body>
+  <header class="bar">
+    <a class="brand" href="./"><img width="26" height="26" src="./assets/images/tachyon-mark.svg" alt="">Tachyon</a>
+    <button id="menu" aria-controls="routes" aria-expanded="false">Menu</button>
+    <nav id="routes" aria-label="Main">
+      <a href="./#try">Try</a>
+      <a href="./#themes">Themes</a>
+      <a href="./#disks">Disks</a>
+      <a href="./#install">Download</a>
+      <a href="https://mariyaholic.github.io/docs/tachyon/">Manual <span aria-hidden="true">↗</span></a>
+    </nav>
+    <button id="theme"><svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18z"/></svg><span>Light</span></button>
+  </header>
+  <main class="missing">
+    <p class="platform">HTTP 404</p>
+    <h1>Page missing</h1>
+    <a class="primary" href="./#try">Tachyon search</a>
+  </main>
+</body>
+</html>
