@@ -48,7 +48,7 @@ button[aria-pressed="true"] {
 h1,h2,h3,p,pre { margin:0 }
 h1,h2 { font-family:var(--display); font-style:italic; font-weight:900; letter-spacing:-.02em; line-height:.98; color:var(--bright) }
 h3 { font-family:var(--display); font-style:italic; font-weight:800; font-size:20px; color:var(--bright); margin-bottom:8px }
-code,pre,kbd,output,time,small,.platform,#count,#position,#summary,.close-heading { font-family:var(--mono) }
+code,pre,kbd,output,time,small,.platform,#count,#position,#summary,.close-heading { font-family:var(--ui); font-variant-numeric:tabular-nums }
 img,svg { display:block; max-width:100%; height:auto }
 
 /* 44px top rail */
@@ -61,8 +61,7 @@ header.bar {
   display:flex;
   align-items:center;
   gap:16px;
-  background:color-mix(in srgb,var(--ground) 92%,transparent);
-  backdrop-filter:blur(8px);
+  background:var(--ground);
   border-bottom:1px solid var(--line);
 }
 .brand {
@@ -152,7 +151,7 @@ main > section > * { width:var(--width); margin-inline:auto }
   margin-bottom:24px;
   border-bottom:1px solid var(--line-strong);
 }
-.chapter span { font:400 14px/1 var(--mono); color:var(--accent-bright); white-space:nowrap }
+.chapter span { font:400 14px/1 var(--ui); color:var(--accent-bright); white-space:nowrap }
 .chapter h2 { font-size:clamp(26px,3vw,38px) }
 .line { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap }
 .split { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:24px; align-items:start }
@@ -251,6 +250,8 @@ main > section > * { width:var(--width); margin-inline:auto }
   text-decoration:none;
 }
 .primary:hover { background:var(--accent-bright); color:var(--on-accent) }
+.src-link { color:var(--bright); font:600 14.5px var(--ui); text-decoration:underline; text-underline-offset:4px }
+.src-link:hover { color:var(--accent-bright) }
 #shortcut { background:var(--panel); border-color:var(--line-strong); font-size:13px; color:var(--muted) }
 kbd {
   display:inline-block;
@@ -270,7 +271,7 @@ kbd {
   flex-wrap:wrap;
   gap:6px 8px;
   margin-top:14px;
-  font:500 12.5px var(--mono);
+  font:500 12.5px var(--ui);
   color:var(--muted);
 }
 .quick-try #chips {
@@ -299,7 +300,7 @@ kbd {
   transform-origin:left center;
 }
 .panel-top { padding:8px 12px; background:var(--panel-2); border-bottom:1px solid var(--line); font-size:13px }
-.panel-top strong { display:inline-flex; align-items:center; color:var(--bright); font-family:var(--mono) }
+.panel-top strong { display:inline-flex; align-items:center; color:var(--bright); font-family:var(--ui) }
 .well { padding:10px; background:var(--ground) }
 .query {
   display:flex;
@@ -359,7 +360,7 @@ kbd {
 .filename { font:500 14px/1.2 var(--ui); color:var(--bright); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .filename mark { background:color-mix(in srgb,var(--accent) 36%,transparent); color:var(--bright); padding:0 1px; border-radius:2px }
 .file-row small { display:block; font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
-.file-row span,.file-row time { font:400 12px/1 var(--mono); color:var(--muted); white-space:nowrap }
+.file-row span,.file-row time { font:400 12px/1 var(--ui); color:var(--muted); white-space:nowrap }
 .close-heading {
   padding:6px 10px 3px;
   font-size:11px;
@@ -379,8 +380,8 @@ kbd {
   white-space:pre-wrap;
   overflow-wrap:anywhere;
 }
-.status { margin-top:8px; font:400 11.5px/1.2 var(--mono); color:var(--muted) }
-.base { padding:6px 12px; background:var(--panel-2); border-top:1px solid var(--line); font:400 11.5px/1 var(--mono); color:var(--muted) }
+.status { margin-top:8px; font:400 11.5px/1.2 var(--ui); color:var(--muted) }
+.base { padding:6px 12px; background:var(--panel-2); border-top:1px solid var(--line); font:400 11.5px/1 var(--ui); color:var(--muted) }
 
 body.quiet .bar,body.quiet main > :not(#try),body.quiet #try > :not(.mount) { opacity:.18; filter:blur(2px) }
 body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(--accent) }
@@ -397,13 +398,13 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
   border:1px solid var(--line-strong);
   background:var(--ground);
   color:var(--bright);
-  font:700 20px/1.2 var(--mono);
+  font:700 20px/1.2 var(--ui);
   min-height:38px;
 }
 #matches { display:grid; gap:2px; padding:6px; border:1px solid var(--line); border-radius:6px; background:var(--ground) }
 .scope { display:grid; gap:8px; padding:12px; border:1px solid var(--line); border-radius:6px; background:var(--input) }
 #timeline { width:100%; height:180px }
-#timeline text { fill:var(--muted); font:400 22px var(--mono) }
+#timeline text { fill:var(--muted); font:400 22px var(--ui) }
 #timeline .hits { fill:var(--accent-bright); font-weight:700 }
 #scrub { width:100%; accent-color:var(--accent); cursor:pointer }
 .transport { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
@@ -454,7 +455,7 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
   border-radius:4px;
   border:1px solid var(--line);
   background:var(--input);
-  font:600 14px/1.2 var(--mono);
+  font:600 14px/1.2 var(--ui);
   color:var(--bright);
 }
 #preview > header small,#enlarged > header small { color:var(--muted) }
@@ -487,7 +488,7 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
 }
 #viewer::backdrop { background:rgba(10,8,6,.84) }
 #viewer > .line { padding:10px 14px; border-bottom:1px solid var(--line); background:var(--panel-2) }
-#viewer-name { font-family:var(--mono); color:var(--bright) }
+#viewer-name { font-family:var(--ui); color:var(--bright) }
 #viewer .viewport { overflow:auto; max-height:calc(92vh - 58px); padding:20px; background:var(--ground) }
 #enlarged { width:150%; max-width:none; cursor:default }
 
@@ -524,7 +525,7 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
 }
 .switch::after {
   content:"OFF";
-  font:700 11px/1 var(--mono);
+  font:700 11px/1 var(--ui);
   padding:3px 6px;
   border-radius:3px;
   border:1px solid var(--line);
@@ -559,7 +560,7 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
 }
 .config-details summary,.checksums summary {
   cursor:pointer;
-  font:600 14.5px var(--mono);
+  font:600 14.5px var(--ui);
   color:var(--muted);
   list-style-position:inside;
 }
@@ -573,7 +574,7 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
 .dl-card.primary-card { border-color:var(--accent); background:color-mix(in srgb,var(--accent) 12%,var(--panel)) }
 .dl-card strong { display:block; font:700 17px/1.2 var(--ui); color:var(--bright) }
 .dl-card small { display:block; font-size:13.5px; color:var(--muted); margin-top:4px }
-.dl-card span { font:700 15px var(--mono); color:var(--accent-bright); white-space:nowrap }
+.dl-card span { font:700 15px var(--ui); color:var(--accent-bright); white-space:nowrap }
 @media (max-width: 760px) { .download-cards { grid-template-columns:minmax(0,1fr) } }
 
 /* Install */
@@ -581,7 +582,7 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
 #downloads { margin-top:22px; display:grid; gap:14px }
 table { width:100%; border-collapse:collapse; font-size:13.5px; background:var(--panel); border:1px solid var(--line-strong) }
 th,td { padding:10px 12px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top }
-th { background:var(--panel-2); color:var(--bright); font-family:var(--mono); font-size:12.5px }
+th { background:var(--panel-2); color:var(--bright); font-family:var(--ui); font-size:12.5px }
 td code { font-size:12px; color:var(--muted); overflow-wrap:anywhere }
 #snippet {
   padding:14px 16px;
@@ -604,7 +605,8 @@ footer {
   border-top:1px solid var(--line);
   font-size:14px;
 }
-footer strong { font-family:var(--mono); color:var(--accent-bright) }
+footer .credit { margin-right:auto; color:var(--muted) }
+footer strong { font-family:var(--ui); color:var(--accent-bright) }
 
 /* Snappy 220ms reveal */
 [data-reveal] { transition:opacity .22s var(--ease-out),transform .22s var(--ease-out) }

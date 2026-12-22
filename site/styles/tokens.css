@@ -14,18 +14,10 @@
   font-display: swap;
 }
 
-@font-face {
-  font-family: "CMU Typewriter Text";
-  src: url("../assets/fonts/cmu-typewriter-text.woff2") format("woff2");
-  font-weight: 400;
-  font-display: swap;
-}
-
 :root {
   --display: Anybody, "Arial Black", Impact, sans-serif;
   --body: "Archivo", "Segoe UI", system-ui, sans-serif;
   --ui: "Archivo", "Segoe UI", Meiryo, system-ui, sans-serif;
-  --mono: "CMU Typewriter Text", "Courier New", monospace;
   --row-height: 40px;
   --window-width: 680px;
   --window-height: 440px;
