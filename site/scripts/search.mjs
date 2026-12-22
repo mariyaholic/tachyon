@@ -4,7 +4,8 @@ export function start(files, open) {
   const $ = id => document.getElementById(id)
   const buttons = [...$('families').children]
   const viewer = $('viewer')
-  let current = 1, face = 'dark'
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)')
+  let current = 1, face = 'dark', initialized = false
   const {literal} = search(files, 'score')
 
   const notes = {
@@ -30,6 +31,13 @@ export function start(files, open) {
       frame.innerHTML = '<header class="line">score <small>5 literal</small></header>'
       frame.append(...literal.map(file => fileRow(file, 'score')))
     }
+    if (initialized && !reduced.matches) {
+      const p = $('preview')
+      p.classList.remove('swapping')
+      void p.offsetWidth
+      p.classList.add('swapping')
+    }
+    initialized = true
   }
   function step(delta) {
     current = (current + delta + buttons.length) % buttons.length

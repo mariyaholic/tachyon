@@ -22,7 +22,7 @@ export function start(files) {
   const fill = document.createElement('div')
   fill.className = 'selection'
   fill.setAttribute('aria-hidden', 'true')
-  let matches = [], rows = [], current = -1, painted = 0
+  let matches = [], rows = [], current = -1, painted = 0, hasRenderedOnce = false
   let stopSlide, stopEdge, prior, drawnRow = 0
 
   function select(index, slide = false) {
@@ -83,6 +83,10 @@ export function start(files) {
       row.id = 'entry-' + i
       row.setAttribute('role', 'option')
       row.setAttribute('aria-selected', false)
+      if (hasRenderedOnce && !reduced.matches && i < 8) {
+        row.classList.add('entering')
+        row.style.setProperty('--i', String(i))
+      }
       row.onmousedown = event => event.preventDefault()
       row.onclick = () => {
         select(i, true)
@@ -94,6 +98,7 @@ export function start(files) {
     })
     $('#sample').textContent = files.length + ' sample entries'
     $('#count').textContent = literal.length + ' literal' + (close.length ? ' · ' + close.length + ' close' : '')
+    hasRenderedOnce = true
     select(0)
   }
 

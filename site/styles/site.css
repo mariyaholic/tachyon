@@ -38,6 +38,7 @@ button {
   transition:border-color .14s ease,background-color .14s ease,color .14s ease,transform .18s var(--ease-out);
 }
 button:hover:not(:disabled) { border-color:var(--accent); color:var(--accent-bright) }
+button:active:not(:disabled),.primary:active { transform:translateY(1px) scale(.985) }
 button:disabled { opacity:.42; cursor:not-allowed }
 button[aria-pressed="true"] {
   border-color:var(--accent);
@@ -144,6 +145,7 @@ main > section > * { width:var(--width); margin-inline:auto }
 #install { --base:var(--band-install); --prev:var(--band-disks); --next:var(--ground) }
 
 .chapter {
+  position:relative;
   display:flex;
   align-items:baseline;
   gap:14px;
@@ -151,6 +153,20 @@ main > section > * { width:var(--width); margin-inline:auto }
   margin-bottom:24px;
   border-bottom:1px solid var(--line-strong);
 }
+.chapter::after {
+  content:"";
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:-1px;
+  height:2px;
+  background:linear-gradient(90deg,var(--accent),transparent 78%);
+  transform:scaleX(0);
+  transform-origin:left center;
+  transition:transform .65s var(--ease-out);
+  pointer-events:none;
+}
+.chapter.in-view::after { transform:scaleX(1) }
 .chapter span { font:400 14px/1 var(--ui); color:var(--accent-bright); white-space:nowrap }
 .chapter h2 { font-size:clamp(26px,3vw,38px) }
 .line { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap }
@@ -222,10 +238,25 @@ main > section > * { width:var(--width); margin-inline:auto }
   object-fit:cover;
   opacity:.82;
 }
+.scene::before {
+  content:"";
+  position:absolute;
+  inset:0;
+  z-index:1;
+  pointer-events:none;
+  background:linear-gradient(108deg,transparent 30%,rgba(181,220,60,.08) 49%,rgba(255,255,255,.05) 53%,transparent 70%);
+  transform:translateX(-48%);
+  animation:benchSweep 14s ease-in-out infinite alternate;
+}
+@keyframes benchSweep {
+  from { transform:translateX(-48%) }
+  to { transform:translateX(48%) }
+}
 .scene::after {
   content:"";
   position:absolute;
   inset:0;
+  z-index:2;
   background:radial-gradient(ellipse at 32% 28%,rgba(17,12,10,.34),rgba(17,12,10,.78) 72%),linear-gradient(180deg,rgba(17,12,10,.45),rgba(17,12,10,.15) 45%,rgba(17,12,10,.88) 100%);
 }
 [data-theme="light"] .scene img.bench-art { opacity:.18 }
@@ -248,6 +279,7 @@ main > section > * { width:var(--width); margin-inline:auto }
   color:var(--on-accent);
   font:700 15px/1.1 var(--ui);
   text-decoration:none;
+  transition:background-color .16s ease,border-color .16s ease,transform .14s var(--ease-out);
 }
 .primary:hover { background:var(--accent-bright); color:var(--on-accent) }
 .src-link { color:var(--bright); font:600 14.5px var(--ui); text-decoration:underline; text-underline-offset:4px }
@@ -311,6 +343,11 @@ kbd {
   border:1px solid var(--line-strong);
   background:var(--input);
   color:var(--accent-bright);
+  transition:border-color .18s ease,box-shadow .18s ease;
+}
+.query:focus-within {
+  border-color:var(--accent);
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent);
 }
 #q {
   flex:1;
@@ -353,6 +390,14 @@ kbd {
   padding:4px 10px;
   border-radius:var(--radius-row);
   cursor:pointer;
+}
+.file-row.entering {
+  animation:rowIn .18s var(--ease-out) both;
+  animation-delay:calc(var(--i, 0) * 18ms);
+}
+@keyframes rowIn {
+  from { opacity:0; transform:translateX(-6px) }
+  to { opacity:1; transform:none }
 }
 .file-row svg { color:var(--muted) }
 .file-row[aria-selected="true"] svg { color:var(--accent-bright) }
@@ -428,11 +473,12 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
   box-shadow:0 4px 0 rgba(0,0,0,.35);
 }
 .tray .thumb { display:block; overflow:hidden; border-radius:4px; border:1px solid var(--line); transition:transform .2s var(--ease-out) }
-.tray img { width:100%; height:auto; display:block }
+.tray img { width:100%; height:auto; display:block; transition:transform .26s var(--ease-out) }
 .tray small { font-size:11px; color:var(--muted) }
 .tray strong { font:800 italic 15px/1.1 var(--display); color:var(--bright) }
 .tray button:hover { border-color:var(--accent) }
 .tray button:hover .thumb { transform:translateY(-3px) }
+.tray button:hover .thumb img { transform:scale(1.03) }
 .tray button[aria-pressed="true"] { border-color:var(--accent); box-shadow:0 6px 16px rgba(0,0,0,.34),0 0 0 1px var(--accent) }
 
 .rules-list { list-style:none; padding:0; margin:0; display:grid; gap:10px }
@@ -448,6 +494,11 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
   background:var(--ground);
   color:var(--text);
   cursor:zoom-in;
+}
+#preview.swapping { animation:previewSwap .26s var(--ease-out) }
+@keyframes previewSwap {
+  from { opacity:.35; transform:translateY(6px) }
+  to { opacity:1; transform:none }
 }
 #preview > header,#enlarged > header {
   padding:6px 10px;
@@ -505,7 +556,7 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
   border-radius:6px;
   background:var(--panel-2);
 }
-.bay .led { margin:0 }
+.bay .led { margin:0; transition:background-color .24s ease,box-shadow .24s ease }
 .bay[data-state="yes"] .led { background:var(--accent); box-shadow:0 0 8px var(--accent) }
 .bay[data-state="no"] .led { background:var(--secondary); box-shadow:0 0 8px var(--secondary) }
 .bay[data-state="later"] .led { background:var(--muted); box-shadow:none }
@@ -522,6 +573,7 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
   background:var(--input);
   border:1px solid var(--line-strong);
   color:var(--text);
+  transition:border-color .18s ease,background-color .18s ease,color .18s ease;
 }
 .switch::after {
   content:"OFF";
@@ -530,6 +582,7 @@ body.quiet #palette { box-shadow:0 24px 80px rgba(0,0,0,.78); border-color:var(-
   border-radius:3px;
   border:1px solid var(--line);
   color:var(--muted);
+  transition:border-color .18s ease,background-color .18s ease,color .18s ease;
 }
 .switch[aria-checked="true"] { border-color:var(--accent); color:var(--bright) }
 .switch[aria-checked="true"]::after { content:"ON"; background:var(--accent); border-color:var(--accent); color:var(--on-accent) }

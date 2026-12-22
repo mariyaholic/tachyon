@@ -36,20 +36,37 @@ links.addEventListener('click', () => toggleMenu(false))
 
 const motion = matchMedia('(prefers-reduced-motion: reduce)')
 function reveal() {
-  if (motion.matches || !('IntersectionObserver' in window)) return
+  const targets = [...document.querySelectorAll('[data-reveal], .chapter')]
+  const show = el => { el.classList.remove('waiting'); el.classList.add('in-view') }
+  if (motion.matches || !('IntersectionObserver' in window)) {
+    for (const item of targets) show(item)
+    return
+  }
   const observer = new IntersectionObserver(entries => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue
-      entry.target.classList.remove('waiting')
+      show(entry.target)
       observer.unobserve(entry.target)
     }
   }, {rootMargin: '0px 0px 40px'})
-  for (const item of document.querySelectorAll('[data-reveal]')) {
-    if (item.getBoundingClientRect().top < innerHeight) continue
+  for (const item of targets) {
+    if (item.getBoundingClientRect().top < innerHeight) {
+      show(item)
+      continue
+    }
     item.classList.add('waiting')
-    item.addEventListener('focusin', () => item.classList.remove('waiting'), {once: true})
+    item.addEventListener('focusin', () => show(item), {once: true})
     observer.observe(item)
   }
+  const sweep = () => {
+    for (const item of targets) {
+      if (item.classList.contains('waiting') && item.getBoundingClientRect().top <= innerHeight + 60) {
+        show(item)
+        observer.unobserve(item)
+      }
+    }
+  }
+  window.addEventListener('scroll', sweep, {passive: true})
 }
 
 if (document.getElementById('try')) {
